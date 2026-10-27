@@ -453,7 +453,7 @@ impl Live {
 
 /// Threads for bulk lstat: path lookups scale further than opens do.
 pub fn stat_pool() -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new().num_threads(12).start_handler(|_| crate::no_materialize()).build().unwrap()
+    rayon::ThreadPoolBuilder::new().num_threads(crate::safety::MAX_WORKERS).start_handler(|_| crate::no_materialize()).build().unwrap()
 }
 
 /// Visit every entry of a scan with its full path.

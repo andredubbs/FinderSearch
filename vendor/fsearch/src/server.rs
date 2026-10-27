@@ -19,6 +19,10 @@ pub fn socket_path(dir: &Path) -> PathBuf {
 }
 
 pub fn serve(dir: PathBuf, home: String) {
+    if let Err(error) = fsearch::safety::check_start(&home) {
+        eprintln!("fsearch: {error}");
+        return;
+    }
     // One daemon per socket. (The engine's own lock decides who writes the
     // index: an app embedding fsearch may own it while the daemon follows.)
     std::fs::create_dir_all(&dir).ok();
@@ -103,7 +107,11 @@ fn handle(mut conn: UnixStream, cx: &Ctx) {
             continue;
         }
         out.clear();
-        respond(&line, cx, &mut out);
+        if let Err(error) = fsearch::safety::check_start(cx.engine.home()) {
+            put(&mut out, &json!({"ok": false, "deferred": true, "error": error}));
+        } else {
+            respond(&line, cx, &mut out);
+        }
         if conn.write_all(&out).is_err() {
             return;
         }
@@ -917,13 +925,18 @@ fn kind_name(k: u8) -> &'static str {
 
 /// Connect to the daemon, starting it if it isn't running.
 pub fn connect(dir: &Path) -> std::io::Result<UnixStream> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    fsearch::safety::check_start(&home).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, error)
+    })?;
     let sock = socket_path(dir);
     if let Ok(s) = UnixStream::connect(&sock) {
         return Ok(s);
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("daemon.log"))?;
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    // Starting the native executable here would bypass its resource supervisor.
+    let mut cmd = std::process::Command::new(fsearch::safety::daemon_launcher(&home));
     // Own session: closing the terminal that started it doesn't kill it.
     unsafe {
         cmd.pre_exec(|| {
@@ -934,8 +947,12 @@ pub fn connect(dir: &Path) -> std::io::Result<UnixStream> {
     // Set here too, so the daemon a search starts needn't restart itself
     // in it (main.rs `space_efficient`): 4 ms off that first answer.
     cmd.env("MallocSpaceEfficient", "1");
-    cmd.arg("serve").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
+    let mut child = cmd.arg("serve").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
     for _ in 0..1500 {
+        if child.try_wait()?.is_some_and(|status| status.code() == Some(75)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "FSearch daemon temporarily paused by resource supervisor; do not retry automatically"));
+        }
         std::thread::sleep(Duration::from_millis(2));
         if let Ok(s) = UnixStream::connect(&sock) {
             return Ok(s);

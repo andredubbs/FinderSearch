@@ -3120,7 +3120,7 @@ fn helpers() -> &'static Helpers {
     static H: std::sync::OnceLock<&'static Helpers> = std::sync::OnceLock::new();
     H.get_or_init(|| {
         let h: &'static Helpers = Box::leak(Box::new(Helpers { latest: Default::default(), bell: Default::default() }));
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).max(SCAN_READERS);
+        let n = crate::safety::MAX_WORKERS;
         for i in 1..n {
             let spawned = std::thread::Builder::new().name(format!("fsearch-help-{i}")).spawn(move || {
                 // Someone is waiting: keep off the slow cores and out of the
@@ -3155,6 +3155,7 @@ fn helpers() -> &'static Helpers {
 /// this never waits on a helper still waking up (~0.1 ms when they sleep):
 /// one that wakes late finds no lane left.
 fn run_lanes(n: usize, job: &(dyn Fn() + Sync)) {
+    let n = n.min(crate::safety::MAX_WORKERS);
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
     if n <= 1 {
         return job();

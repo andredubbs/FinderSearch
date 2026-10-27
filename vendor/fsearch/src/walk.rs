@@ -121,6 +121,7 @@ pub fn scan_disk(threads: usize) -> Vec<Listing> {
 }
 
 fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
+    let threads = threads.clamp(1, crate::safety::MAX_WORKERS);
     raise_fd_limit();
     let fd = if blocked(root) { -1 } else { CString::new(root).map_or(-1, |c| unsafe { libc::open(c.as_ptr(), OPEN_DIR) }) };
     // Paths are only tracked when there is something to skip.

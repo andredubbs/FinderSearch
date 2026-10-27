@@ -27,7 +27,7 @@ const COMPACT_PENDING: usize = 50_000;
 const COMPACT_GAP: Duration = Duration::from_secs(15 * 60);
 const COMPACT_HARD: usize = 2_000_000;
 const COMPACT_EVERY: Duration = Duration::from_secs(12 * 3600);
-const SCAN_THREADS: usize = 8;
+const SCAN_THREADS: usize = crate::safety::MAX_WORKERS;
 const CONTENT_QUIET: Duration = Duration::from_secs(2);
 const CONTENT_MAX_WAIT: Duration = Duration::from_secs(300);
 /// How often a follower checks whether it can take over or reload.
@@ -168,6 +168,7 @@ fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
+            .num_threads(crate::safety::MAX_WORKERS)
             .thread_name(|i| format!("fsearch-search-{i}"))
             .start_handler(|_| {
                 unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
@@ -233,6 +234,7 @@ impl Engine {
     /// while a saved index loads, and answer `Err` while the very first run
     /// builds one.
     pub fn start(opts: Options) -> Result<Engine, String> {
+        crate::safety::check_start(&opts.home)?;
         std::fs::create_dir_all(&opts.dir).map_err(|e| e.to_string())?;
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
@@ -332,9 +334,8 @@ impl Engine {
                     s.watch(if owner && from == 0 { now } else { from });
                 }
             }
-            if let Some(l) = s.live.read().unwrap().as_ref() {
-                l.base.prefault();
-            }
+            // Keep the saved index demand-paged. Prefaulting every entry on
+            // startup competes with the interactive workstation for memory.
             if owner {
                 rescan_unskipped(&s);
             }
@@ -353,6 +354,8 @@ impl Engine {
     /// search starts fast. The spinning stops when a search starts (the
     /// search keeps the cores busy itself) and when `d` runs out.
     pub fn keep_warm(&self, d: Duration) {
+        // Background search must not keep a CPU spinning between requests.
+        if !crate::safety::ALLOW_WARM_SPIN { return; }
         let w = warmer();
         let now = now_ns();
         // They stay up for the first few ms anyway.
@@ -665,7 +668,7 @@ fn under(path: &[u8], dir: &[u8]) -> bool {
 /// Threads for listing one folder a search waits on (the whole-disk crawl
 /// pauses meanwhile): on the M6, Linux's 102k entries list in 131 ms on 8,
 /// 106 on 12, 95 on 16.
-const EARLY_THREADS: usize = 16;
+const EARLY_THREADS: usize = crate::safety::MAX_WORKERS;
 
 /// Listings for an index of just `dir`: a level from "/" down to it, each
 /// with the one entry its parent's listing has for the next, then `dir`'s
@@ -738,7 +741,7 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // Indexing file contents is background work: utility QoS keeps it off
     // the user's way (lower CPU priority and IO tier).
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
-    let pool = content_pool(4, libc::qos_class_t::QOS_CLASS_UTILITY);
+    let pool = content_pool(crate::safety::MAX_WORKERS, libc::qos_class_t::QOS_CLASS_UTILITY);
     let home = shared.home.as_bytes().to_vec();
     // First run, while the whole disk is listed: index the folders searches
     // ask about from their early indexes. (A request that comes as the
@@ -840,8 +843,8 @@ fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bo
     // threads 27.2-30.1 s (250-300 s system CPU).
     let fast;
     let pool = if first {
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
-        fast = content_pool(threads, libc::qos_class_t::QOS_CLASS_USER_INITIATED);
+        let threads = crate::safety::MAX_WORKERS;
+        fast = content_pool(threads, libc::qos_class_t::QOS_CLASS_UTILITY);
         &fast
     } else {
         pool

@@ -93,6 +93,9 @@ final class Engine: SearchService, @unchecked Sendable {
         }
     }
     private func connect() throws {
+        // Check before reusing a pipe or attempting daemon recovery. A GUI
+        // reconnect must not override the workstation recovery hold.
+        if let reason = Self.recoveryHoldReason() { throw Failure.message(reason) }
         if process?.isRunning == true { return }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/fsearch").path
         let candidates = [
@@ -126,6 +129,12 @@ final class Engine: SearchService, @unchecked Sendable {
         connectedBinary = binary
         process = p; input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading
         buffer.removeAll()
+    }
+    static func recoveryHoldReason(home: String = NSHomeDirectory()) -> String? {
+        let path = URL(fileURLWithPath: home).appendingPathComponent(
+            ".local/state/automation-run/paused/fsearch").path
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return "Search is paused during workstation recovery. It will not restart automatically."
     }
     private final class Cancellation: @unchecked Sendable {
         private let lock = NSLock()
