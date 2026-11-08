@@ -177,7 +177,7 @@ enum StorageRules {
     static let nodeModules = StorageRule(
         id: 20, verdict: .removable, protection: .none, rebuildsFromNeighbours: true,
         title: "Node packages",
-        reason: "Installed npm packages. Run npm, pnpm or yarn install next to package.json to get them back."
+        reason: "Installed npm packages in a Git project. Run npm, pnpm or yarn install next to package.json to get them back."
     )
     static let cargoTarget = StorageRule(
         id: 21, verdict: .removable, protection: .none, rebuildsFromNeighbours: true,
@@ -323,13 +323,21 @@ enum StorageRules {
         }
 
         // By name, with the evidence that makes the name meaningful.
-        if name == "node_modules" && input.parentMarkers.contains(.packageJSON) { return nodeModules }
+        // Build folders count as rebuildable only inside a source project you work on.
+        // The same names inside an app's own data (~/Library, ~/.vscode/extensions)
+        // belong to that app, which may not reinstall them.
+        let inWorkingProject = input.insideProject || input.parentMarkers.contains(.git)
+        if name == "node_modules" && input.parentMarkers.contains(.packageJSON) && inWorkingProject {
+            return nodeModules
+        }
         if name == "target" && input.markers.contains(.cacheTag)
             && input.parentMarkers.contains(.cargoManifest)
         {
             return cargoTarget
         }
-        if name == ".build" && input.parentMarkers.contains(.swiftPackage) { return swiftBuild }
+        if name == ".build" && input.parentMarkers.contains(.swiftPackage) && inWorkingProject {
+            return swiftBuild
+        }
         if name == "__pycache__" { return pythonBytecode }
         if toolCacheNames.contains(name)
             && (input.parentMarkers.contains(.packageJSON) || input.parentMarkers.contains(.git)

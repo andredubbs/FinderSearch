@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- Add a read-only Disk Usage analyzer with cancellable scans and bounded sunburst exploration.
+- Add a Disk Usage analyzer with cancellable scans and bounded sunburst exploration.
+- Turn it into Storage Review: every folder is labelled Keep, Hold or OK to remove with the
+  reason and how it comes back; your own decisions override the rules and protect what is
+  inside; Levo's findings are compared and disagreements listed; a cleanup basket moves
+  checked items to the Trash with Undo.
+- Scan with bulk attribute reads on several threads, count full APFS clones once, and keep
+  whole-disk scans within bounded memory by grouping small files and summarising small folders.
 
 ## 0.4.9 — 2026-10-13
 

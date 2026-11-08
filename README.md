@@ -23,6 +23,9 @@ preview files, and manage your files in a familiar macOS interface.
   each file with line numbers and highlighted matches.
 - **Browse your way.** Icon, list, column, and gallery views, Quick Look previews,
   and tabs that restore when you reopen the app.
+- **Review storage.** See what is taking space, which folders to keep and which can go
+  (with the reason and how each comes back), compare with Levo, and move picked items
+  to the Trash with Undo. [How it decides →](docs/USAGE.md#review-storage)
 - **Analyze disk usage.** Explore folder and volume sizes in an interactive chart
   and ranked list; choose what to scan and whether to compare allocated space or
   file size. [How it works →](docs/USAGE.md#analyze-disk-usage)

@@ -176,7 +176,7 @@ struct StorageFileActions {
         root: URL,
         scanner: @escaping Scan = { url, control, progress in
             try await DiskUsageScanner.scan(
-                root: url, control: control, options: .storage, progress: progress)
+                root: url, control: control, options: .storage(for: url), progress: progress)
         },
         volumeLoader: @escaping @Sendable () async throws -> [MountedVolume] = {
             try await MountedVolume.load()
@@ -1212,7 +1212,7 @@ struct DiskUsageView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text(
-                    "On Disk counts allocated blocks. Hard links and full APFS clones are counted once; clones edited after copying, snapshots and purgeable space are not accounted for, so a total here can differ from the space deleting it frees. Files under 1 MB are grouped, and folders under 1 MB are summarised."
+                    "On Disk counts allocated blocks. Hard links and full APFS clones are counted once; clones edited after copying, snapshots and purgeable space are not accounted for, so a total here can differ from the space deleting it frees. Small files are grouped and small folders summarised (1 MB for a folder scan; 8 MB and 32 MB for a whole disk or home folder) so large scans stay within bounded memory."
                 )
                 .font(.caption2).foregroundStyle(.tertiary)
             }

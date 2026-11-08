@@ -140,10 +140,10 @@ not intentionally download cloud file contents.
 
 ### Analyze disk usage
 
-Open the toolbar’s pie-chart button or choose **View → Analyze Disk Usage…**
+Open the toolbar’s pie-chart button or choose **View → Storage Review…**
 (**Shift-Command-U**). It scans the selected folder, or the current
-folder if nothing is selected. The tool is read-only: it does not delete or change
-files. The scanner reads filesystem metadata and directory listings, not file
+folder if nothing is selected. Scanning never changes files; the only action is
+the cleanup basket described under [Review storage](#review-storage). The scanner reads filesystem metadata and directory listings, not file
 contents, and does not intentionally download cloud-file contents.
 
 Choose **On Disk** to compare allocated blocks, or **File Size** for logical file
@@ -167,6 +167,39 @@ the scan total; unscanned areas, other volumes, APFS snapshots, and purgeable sp
 make them differ. **On Disk** is a metadata estimate, not reclaimable space:
 APFS clones and other shared blocks may be counted for each file, and snapshot
 accounting limits precision.
+
+### Review storage
+
+Every folder the scan recognises gets a label, shown as a tag in the list and
+explained under it when selected:
+
+- **Keep**: unique work, history or state that cannot be rebuilt (conversation
+  history, logs, browser profiles, your Documents/Desktop/Pictures/Mail, Git
+  projects, Xcode archives).
+- **Hold**: possibly disposable, but nothing shows how to get it back (backups,
+  Python environments, caches that contain databases, data folders inside projects).
+- **OK to remove**: rebuilt or re-downloaded from something that still exists
+  (node_modules beside package.json, Cargo target with CACHEDIR.TAG, SwiftPM .build,
+  __pycache__, Xcode DerivedData, package download caches, app caches without
+  databases).
+
+History, logs, profiles and backups protect everything inside them. A folder no
+rule recognises is left unlabelled and is never offered. Folders inside your own
+files are offered only when they rebuild from files right beside them.
+
+Under **Your call**, mark anything Keep, Hold or OK to remove. Your decisions are
+saved in `~/Library/Application Support/FinderSearch/storage-decisions.json`,
+override the rules, and a Keep or Hold also protects everything inside.
+
+The list above the details switches between **Contents**, **Removable** (every
+top-level item that can go, largest first) and **Levo disagrees** (items Levo would
+remove that the review keeps or holds, read from Levo's own database without
+changing it).
+
+**Add to Cleanup** puts an item in the basket; **Cleanup** in the toolbar shows the
+basket with its total. **Move to Trash…** checks each item again (same file, still
+allowed) and moves it to the Trash through the browser, so **Undo** puts it back.
+Space returns only when you empty the Trash.
 
 Recents uses indexed files modified within 30 days, limited to 1,000 returned
 candidates. Tags use Spotlight metadata and depend on its coverage. Search,

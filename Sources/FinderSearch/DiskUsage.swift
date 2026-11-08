@@ -114,14 +114,30 @@ struct DiskScanOptions: Sendable {
     var home = NSHomeDirectory()
     /// Threads listing folders ahead of the walk. Folder metadata reads wait on the
     /// disk, so several in flight keep an SSD busy (DaisyDisk scans concurrently too).
-    var listingWorkers = 6
+    var listingWorkers = 10
 
     /// Every entry kept, nothing classified: what tests of the raw walk expect.
     static let exact = DiskScanOptions()
-    /// What the Storage window uses: whole-disk scans stay within a few hundred MB.
+    /// What the Storage window uses for a folder: files under 1 MB grouped, folders
+    /// under 1 MB summarised.
     static let storage = DiskScanOptions(
-        foldFilesBelow: 1 << 20, collapseFoldersBelow: 1 << 20, maxNodes: 6_000_000,
+        foldFilesBelow: 1 << 20, collapseFoldersBelow: 1 << 20, maxNodes: 4_000_000,
         classify: true)
+
+    /// Coarser detail for a whole volume or home folder. Measured on ~/Library
+    /// (6.0M entries), 1 MB thresholds kept 1.2M nodes and peaked at 709 MB; a
+    /// 27M-entry Data volume needs coarser grouping to stay bounded.
+    static let storageWholeDisk = DiskScanOptions(
+        foldFilesBelow: 8 << 20, collapseFoldersBelow: 32 << 20, maxNodes: 4_000_000,
+        classify: true)
+
+    static func storage(for root: URL) -> DiskScanOptions {
+        let path = root.standardizedFileURL.path
+        let wide =
+            path == "/" || path == DiskUsageRoots.dataVolumePath || path == NSHomeDirectory()
+            || (path.hasPrefix("/Volumes/") && path.split(separator: "/").count == 2)
+        return wide ? .storageWholeDisk : .storage
+    }
 }
 
 /// Result of one scan.

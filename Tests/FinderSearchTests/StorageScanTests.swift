@@ -120,6 +120,9 @@ final class StorageScanTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let home = root.appendingPathComponent("home")
         try write(home.appendingPathComponent("app/package.json"), bytes: 10)
+        try write(home.appendingPathComponent("app/.git/HEAD"), bytes: 10)
+        try write(home.appendingPathComponent("Library/Application Support/Tool/package.json"), bytes: 10)
+        try write(home.appendingPathComponent("Library/Application Support/Tool/node_modules/z.js"), bytes: 10)
         try write(home.appendingPathComponent("app/node_modules/x/index.js"), bytes: 10)
         try write(home.appendingPathComponent("loose/node_modules/y.js"), bytes: 10)
         try write(home.appendingPathComponent("Library/Caches/com.example.plain/blob"), bytes: 10)
@@ -139,6 +142,9 @@ final class StorageScanTests: XCTestCase {
         }
         XCTAssertEqual(try rule("app/node_modules"), StorageRules.nodeModules.id)
         XCTAssertEqual(try rule("loose/node_modules"), 0, "No package.json beside it: not recognised")
+        XCTAssertEqual(
+            try rule("Library/Application Support/Tool/node_modules"), 0,
+            "An app's own packages are not offered: the app may not reinstall them")
         XCTAssertEqual(try rule("Library/Caches/com.example.plain"), StorageRules.appCache.id)
         XCTAssertEqual(try rule("Library/Caches/com.example.state"), StorageRules.cacheWithDatabase.id)
         XCTAssertEqual(try rule(".claude/projects"), StorageRules.conversationHistory.id)
@@ -158,7 +164,8 @@ final class StorageScanMeasure: XCTestCase {
         }
         let started = Date()
         let snapshot = try await DiskUsageScanner.scan(
-            root: URL(fileURLWithPath: path), control: DiskScanControl(), options: .storage,
+            root: URL(fileURLWithPath: path), control: DiskScanControl(),
+            options: .storage(for: URL(fileURLWithPath: path)),
             progress: { _ in })
         var rules: [UInt8: (count: Int, bytes: UInt64)] = [:]
         for node in snapshot.nodes where node.ruleID != 0 {
