@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Presentation plumbing
@@ -95,13 +96,30 @@ enum DiskUsageRoots {
 
 // MARK: - State
 
-struct DiskUsageRow: Identifiable, Hashable {
+struct DiskUsageRow: Identifiable, Equatable {
     let id: Int
     let name: String
     let isDirectory: Bool
     let bytes: UInt64
     /// Share of the focused folder, 0...1.
     let fraction: Double
+    var kind: DiskUsageNode.Kind = .entry
+    var label: StorageLabel? = nil
+    /// Levo would remove this but the review keeps or holds it.
+    var levoDisagrees = false
+    /// Shown under the name: a location in the Removable and Levo lists.
+    var subtitle: String? = nil
+    var inBasket = false
+    var movedToTrash = false
+}
+
+/// What the browser lends the Storage window for acting on files: moving to the
+/// Trash goes through the browser's own operation queue, so Edit ▸ Undo puts
+/// items back.
+struct StorageFileActions {
+    /// Moves the URLs to the Trash and calls back with the ones that moved.
+    let trash: ([URL], @escaping @MainActor ([URL]) -> Void) -> Void
+    let undo: () -> Void
 }
 
 /// Owns one disk usage session: the current scan, its result and where the user
@@ -113,6 +131,7 @@ struct DiskUsageRow: Identifiable, Hashable {
         @Sendable (URL, DiskScanControl, @escaping @Sendable (DiskScanProgress) -> Void)
         async throws -> DiskUsageSnapshot
     enum Phase: Equatable { case idle, scanning, finished, cancelled, failed(String) }
+    enum ListMode: String, CaseIterable { case contents, removable, levo }
 
     @Published private(set) var root: URL
     @Published private(set) var phase: Phase = .idle
@@ -128,6 +147,24 @@ struct DiskUsageRow: Identifiable, Hashable {
     @Published var metric: DiskUsageMetric = .allocated {
         didSet { if metric != oldValue { refreshRows() } }
     }
+    @Published var listMode: ListMode = .contents {
+        didSet { if listMode != oldValue { selection = nil; refreshRows() } }
+    }
+    @Published private(set) var review: StorageReview?
+    @Published private(set) var candidates: [Int] = []
+    @Published private(set) var disagreements: [StorageReview.Disagreement] = []
+    @Published private(set) var levoOutsideScan = 0
+    @Published private(set) var levoStatus: String?
+    @Published private(set) var levoCount = 0
+    @Published private(set) var reviewing = false
+    @Published private(set) var basket: [Int] = []
+    @Published private(set) var trashed: Set<Int> = []
+    @Published private(set) var actionMessage: String?
+    @Published private(set) var trashing = false
+    let decisions: StorageDecisionStore
+    private var levo: [String: LevoFinding] = [:]
+    private var reviewGeneration = 0
+    private var decisionWatch: AnyCancellable?
 
     private let scanner: Scan
     private let volumeLoader: @Sendable () async throws -> [MountedVolume]
@@ -138,15 +175,21 @@ struct DiskUsageRow: Identifiable, Hashable {
     init(
         root: URL,
         scanner: @escaping Scan = { url, control, progress in
-            try await DiskUsageScanner.scan(root: url, control: control, progress: progress)
+            try await DiskUsageScanner.scan(
+                root: url, control: control, options: .storage, progress: progress)
         },
         volumeLoader: @escaping @Sendable () async throws -> [MountedVolume] = {
             try await MountedVolume.load()
-        }
+        },
+        decisions: StorageDecisionStore? = nil
     ) {
         self.root = root.standardizedFileURL
         self.scanner = scanner
         self.volumeLoader = volumeLoader
+        self.decisions = decisions ?? StorageDecisionStore()
+        decisionWatch = self.decisions.$decisions.dropFirst().sink { [weak self] _ in
+            Task { @MainActor in self?.rebuildReview() }
+        }
     }
 
     // MARK: Scan lifecycle
@@ -182,6 +225,8 @@ struct DiskUsageRow: Identifiable, Hashable {
         root = url
         snapshot = nil; rows = []; focusID = 0; selection = nil
         backStack = []; forwardStack = []
+        review = nil; candidates = []; disagreements = []; basket = []; trashed = []
+        actionMessage = nil; listMode = .contents
         progress = nil; browseError = nil
         phase = .scanning
         let token = generation
@@ -213,7 +258,7 @@ struct DiskUsageRow: Identifiable, Hashable {
         focusID = snapshot.rootID; selection = nil
         backStack = []; forwardStack = []
         phase = .finished
-        refreshRows()
+        rebuildReview()
     }
 
     private func fail(_ error: Error, token: Int) {
@@ -279,22 +324,198 @@ struct DiskUsageRow: Identifiable, Hashable {
     }
 
     private func refreshRows() {
-        guard let focus, snapshot != nil else { rows = []; return }
+        guard let focus, let snapshot else { rows = []; return }
         let metric = metric
-        let total = metric.bytes(in: focus)
-        rows = focus.children.compactMap { node($0) }
-            .map { (node: $0, bytes: metric.bytes(in: $0)) }
-            .sorted {
-                if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
-                let order = $0.node.name.localizedStandardCompare($1.node.name)
-                return order == .orderedSame ? $0.node.id < $1.node.id : order == .orderedAscending
+        let disagreeing = Set(disagreements.map(\.id))
+        let basketSet = Set(basket)
+        func row(_ node: DiskUsageNode, total: UInt64, subtitle: String? = nil) -> DiskUsageRow {
+            let bytes = metric.bytes(in: node)
+            return DiskUsageRow(
+                id: node.id, name: node.name, isDirectory: node.isDirectory, bytes: bytes,
+                fraction: total > 0 ? min(1, Double(bytes) / Double(total)) : 0, kind: node.kind,
+                label: review?.label(for: node.id), levoDisagrees: disagreeing.contains(node.id),
+                subtitle: subtitle, inBasket: basketSet.contains(node.id),
+                movedToTrash: trashed.contains(node.id))
+        }
+        switch listMode {
+        case .contents:
+            let total = metric.bytes(in: focus)
+            rows = focus.children.compactMap { node($0) }
+                .sorted {
+                    let left = metric.bytes(in: $0), right = metric.bytes(in: $1)
+                    if left != right { return left > right }
+                    let order = $0.name.localizedStandardCompare($1.name)
+                    return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+                }
+                .map { row($0, total: total) }
+        case .removable:
+            let total = metric.bytes(in: snapshot.nodes[snapshot.rootID])
+            rows = candidates.compactMap { node($0) }
+                .map { row($0, total: total, subtitle: location(of: $0)) }
+        case .levo:
+            let total = metric.bytes(in: snapshot.nodes[snapshot.rootID])
+            rows = disagreements.compactMap { item in
+                node(item.id).map {
+                    row($0, total: total, subtitle: "\(item.finding.recommendationText) · \(location(of: $0))")
+                }
             }
-            .map {
-                DiskUsageRow(
-                    id: $0.node.id, name: $0.node.name, isDirectory: $0.node.isDirectory,
-                    bytes: $0.bytes,
-                    fraction: total > 0 ? min(1, Double($0.bytes) / Double(total)) : 0)
+        }
+    }
+
+    /// Where a node sits, relative to the scanned root, for list subtitles.
+    func location(of node: DiskUsageNode) -> String {
+        let path = StorageRules.logicalPath(node.path)
+        let home = NSHomeDirectory()
+        let shown = path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        return (shown as NSString).deletingLastPathComponent
+    }
+
+    // MARK: Review
+
+    /// Recomputes labels, the removable list and Levo disagreements off the main
+    /// thread after a scan, a decision or a Levo import.
+    func rebuildReview() {
+        guard let snapshot else { return }
+        let review = StorageReview(snapshot: snapshot, decisions: decisions.decisions, levo: levo)
+        self.review = review
+        basket.removeAll { review.removalBlocker(for: $0) != nil }
+        refreshRows()
+        reviewGeneration += 1
+        let token = reviewGeneration
+        reviewing = true
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                (review.candidates(), review.levoDisagreements())
+            }.value
+            guard let self, token == self.reviewGeneration else { return }
+            self.candidates = result.0
+            self.disagreements = result.1.rows
+            self.levoOutsideScan = result.1.outsideScan
+            self.reviewing = false
+            self.refreshRows()
+        }
+    }
+
+    /// Reads Levo's findings (read-only) and compares them with this review.
+    func loadLevo(
+        _ loader: @escaping @Sendable () throws -> [String: LevoFinding] = { try LevoImport.load() }
+    ) async {
+        do {
+            let findings = try await Task.detached(priority: .utility) { try loader() }.value
+            levo = findings
+            levoCount = findings.values.filter(\.wantsRemoval).count
+            levoStatus = nil
+            rebuildReview()
+        } catch {
+            levoStatus = error.localizedDescription
+        }
+    }
+
+    func label(for id: Int?) -> StorageLabel? { id.flatMap { review?.label(for: $0) } }
+    func levoFinding(for id: Int?) -> LevoFinding? { id.flatMap { review?.levoFinding(for: $0) } }
+    func removalBlocker(for id: Int) -> String? {
+        if trashed.contains(id) { return "Already moved to the Trash." }
+        return review?.removalBlocker(for: id) ?? "The review is not ready."
+    }
+
+    func decide(_ verdict: StorageVerdict?, for id: Int) {
+        guard let node = node(id), node.kind != .smallFiles else { return }
+        decisions.set(verdict, for: StorageRules.logicalPath(node.path))
+    }
+
+    func decision(for id: Int?) -> StorageDecision? {
+        guard let node = node(id), node.kind != .smallFiles else { return nil }
+        return decisions.decisions[StorageRules.logicalPath(node.path)]
+    }
+
+    // MARK: Cleanup basket
+
+    var basketBytes: UInt64 { basket.compactMap { node($0)?.allocatedBytes }.reduce(0, +) }
+
+    func addToBasket(_ ids: [Int]) {
+        for id in ids where !basket.contains(id) && removalBlocker(for: id) == nil {
+            // An item inside one already in the basket is already covered, and a
+            // folder replaces anything of its own already there.
+            if basket.contains(where: { isAncestor($0, of: id) }) { continue }
+            basket.removeAll { isAncestor(id, of: $0) }
+            basket.append(id)
+        }
+        refreshRows()
+    }
+
+    func removeFromBasket(_ id: Int) {
+        basket.removeAll { $0 == id }
+        refreshRows()
+    }
+
+    func clearBasket() { basket = []; refreshRows() }
+
+    private func isAncestor(_ ancestor: Int, of id: Int) -> Bool {
+        var current = node(id)?.parentID
+        while let parent = current {
+            if parent == ancestor { return true }
+            current = node(parent)?.parentID
+        }
+        return false
+    }
+
+    /// Basket items that still match what the scan saw: same inode, same kind,
+    /// still allowed. Anything else is left out and reported.
+    func verifiedBasket() -> (urls: [URL], ids: [Int], problems: [String]) {
+        var urls: [URL] = []
+        var ids: [Int] = []
+        var problems: [String] = []
+        for id in basket {
+            guard let node = node(id) else { continue }
+            if let blocker = removalBlocker(for: id) {
+                problems.append("\(node.name): \(blocker)"); continue
             }
+            var info = stat()
+            guard lstat(node.path, &info) == 0 else {
+                problems.append("\(node.name): no longer exists."); continue
+            }
+            guard info.st_ino == node.inode,
+                (info.st_mode & S_IFMT == S_IFDIR) == node.isDirectory
+            else {
+                problems.append("\(node.name): changed since the scan. Rescan first."); continue
+            }
+            urls.append(URL(fileURLWithPath: node.path, isDirectory: node.isDirectory))
+            ids.append(id)
+        }
+        return (urls, ids, problems)
+    }
+
+    func moveBasketToTrash(using actions: StorageFileActions) {
+        guard !trashing else { return }
+        let checked = verifiedBasket()
+        guard !checked.urls.isEmpty else {
+            actionMessage = checked.problems.isEmpty
+                ? "Nothing to move." : checked.problems.joined(separator: "\n")
+            return
+        }
+        trashing = true
+        let bytes = checked.ids.compactMap { node($0)?.allocatedBytes }.reduce(0, +)
+        let byPath = Dictionary(uniqueKeysWithValues: zip(checked.urls.map(\.path), checked.ids))
+        actions.trash(checked.urls) { [weak self] moved in
+            guard let self else { return }
+            self.trashing = false
+            let movedIDs = moved.compactMap { byPath[$0.path] }
+            self.trashed.formUnion(movedIDs)
+            self.basket.removeAll { movedIDs.contains($0) }
+            var lines = [
+                "Moved \(movedIDs.count) of \(checked.urls.count) items to the Trash (\(ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)) on disk). The space comes back when you empty the Trash. Undo puts them back."
+            ]
+            lines.append(contentsOf: checked.problems)
+            self.actionMessage = lines.joined(separator: "\n")
+            self.refreshRows()
+        }
+    }
+
+    /// After Undo the items are back where they were; the scan still describes them.
+    func noteUndo() {
+        trashed = []
+        actionMessage = "Asked to put the moved items back. Rescan to confirm."
+        refreshRows()
     }
 
     // MARK: Browsing
@@ -335,6 +556,40 @@ private func nodeLabel(_ node: DiskUsageNode) -> String {
     node.parentID == nil ? urlLabel(URL(fileURLWithPath: node.path)) : node.name
 }
 
+extension StorageVerdict {
+    var color: Color {
+        switch self {
+        case .keep: .green
+        case .hold: .orange
+        case .removable: .blue
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .keep: "lock.fill"
+        case .hold: "pause.circle.fill"
+        case .removable: "arrow.3.trianglepath"
+        }
+    }
+}
+
+/// The small Keep / Hold / OK to remove tag on a row.
+private struct VerdictChip: View {
+    let label: StorageLabel
+
+    var body: some View {
+        Text(label.verdict.title)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .foregroundStyle(label.verdict.color)
+            .background(label.verdict.color.opacity(0.14), in: Capsule())
+            .opacity(label.isInherited ? 0.6 : 1)
+            .help("\(label.title). \(label.reason)")
+            .accessibilityLabel("\(label.verdict.title): \(label.title)")
+    }
+}
+
 extension DiskUsageMetric {
     fileprivate var surfaceTitle: String {
         switch self {
@@ -350,13 +605,17 @@ extension DiskUsageMetric {
 /// size-ranked list beside it, and hand a folder back to the browser. Read-only.
 struct DiskUsageView: View {
     let onBrowse: (URL) -> Void
+    let fileActions: StorageFileActions?
     @StateObject private var model: DiskUsageModel
     @Environment(\.dismiss) private var dismiss
     @State private var choosingFolder = false
     @State private var showingIssues = false
+    @State private var showingBasket = false
+    @State private var confirmingTrash = false
 
-    init(rootURL: URL, onBrowse: @escaping (URL) -> Void) {
+    init(rootURL: URL, fileActions: StorageFileActions? = nil, onBrowse: @escaping (URL) -> Void) {
         self.onBrowse = onBrowse
+        self.fileActions = fileActions
         _model = StateObject(wrappedValue: DiskUsageModel(root: rootURL))
     }
 
@@ -371,7 +630,9 @@ struct DiskUsageView: View {
         .task {
             model.start()
             await model.loadVolumes()
+            await model.loadLevo()
         }
+        .sheet(isPresented: $showingBasket) { basketSheet }
         .onDisappear { model.cancel() }
         .onReceive(
             NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)
@@ -443,6 +704,17 @@ struct DiskUsageView: View {
                 "On Disk counts the blocks files occupy. File Size counts the bytes they contain."
             )
             .accessibilityLabel("Size to display")
+            if model.phase == .finished {
+                Button {
+                    showingBasket = true
+                } label: {
+                    Label(
+                        model.basket.isEmpty
+                            ? "Cleanup" : "Cleanup (\(model.basket.count)) · \(formattedBytes(model.basketBytes))",
+                        systemImage: "trash")
+                }
+                .help("Review the items you picked and move them to the Trash")
+            }
             if model.phase == .scanning {
                 Button("Stop") { model.cancel() }
             } else {
@@ -543,6 +815,92 @@ struct DiskUsageView: View {
 
     private var listPane: some View {
         VStack(spacing: 0) {
+            Picker("Show", selection: $model.listMode) {
+                Text("Contents").tag(DiskUsageModel.ListMode.contents)
+                Text(model.reviewing ? "Removable…" : "Removable (\(model.candidates.count))")
+                    .tag(DiskUsageModel.ListMode.removable)
+                Text("Levo disagrees (\(model.disagreements.count))").tag(DiskUsageModel.ListMode.levo)
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .padding(.horizontal, 14).padding(.top, 10)
+            .help("Contents of this folder, everything the review says can go, or where Levo would remove something the review keeps")
+            if model.listMode == .contents {
+                focusHeader
+            } else {
+                modeHeader
+            }
+            Divider()
+            if model.rows.isEmpty {
+                emptyList
+            } else {
+                List(selection: $model.selection) {
+                    ForEach(model.rows) { row in
+                        rowView(row)
+                    }
+                }
+                .onKeyPress(.return) {
+                    guard model.listMode == .contents, let id = model.selection,
+                        model.node(id)?.isDirectory == true, model.node(id)?.kind == .entry
+                    else { return .ignored }
+                    model.drill(id); return .handled
+                }
+                .accessibilityLabel("Items, largest first")
+            }
+            Divider()
+            selectionDetail
+        }
+    }
+
+    @ViewBuilder private var emptyList: some View {
+        switch model.listMode {
+        case .contents:
+            ContentUnavailableView(
+                "Empty Folder", systemImage: "folder",
+                description: Text("There is nothing in this folder."))
+        case .removable:
+            ContentUnavailableView(
+                model.reviewing ? "Reviewing…" : "Nothing Offered", systemImage: "checkmark.shield",
+                description: Text(
+                    "Only folders a rule recognises as rebuildable or replaceable, or that you marked OK to remove, are listed."))
+        case .levo:
+            ContentUnavailableView(
+                "No Disagreements", systemImage: "checkmark.circle",
+                description: Text(
+                    model.levoStatus
+                        ?? "Nothing Levo would remove is kept or held here\(model.levoOutsideScan > 0 ? " (\(model.levoOutsideScan) of Levo's items are outside this scan)" : "")."))
+        }
+    }
+
+    private var modeHeader: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                switch model.listMode {
+                case .removable:
+                    Text("Can go").font(.headline)
+                    Text("\(model.candidates.count.formatted()) items · \(formattedBytes(model.candidates.compactMap { model.node($0)?.allocatedBytes }.reduce(0, +))) on disk")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .levo:
+                    Text("Levo would remove, review keeps").font(.headline)
+                    Text(
+                        model.levoStatus
+                            ?? "\(model.levoCount) Levo removals checked · \(model.levoOutsideScan) outside this scan"
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                case .contents:
+                    EmptyView()
+                }
+            }
+            Spacer(minLength: 4)
+            if model.listMode == .removable {
+                Button("Add All") { model.addToBasket(model.candidates) }
+                    .disabled(model.candidates.isEmpty)
+                    .help("Put every listed item in the cleanup basket")
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    private var focusHeader: some View {
             HStack(spacing: 8) {
                 Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 0) {
@@ -562,43 +920,45 @@ struct DiskUsageView: View {
                 .accessibilityLabel("Browse this folder in FinderSearch")
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
-            Divider()
-            if model.rows.isEmpty {
-                ContentUnavailableView(
-                    "Empty Folder", systemImage: "folder",
-                    description: Text("There is nothing in this folder."))
-            } else {
-                List(selection: $model.selection) {
-                    ForEach(model.rows) { row in
-                        rowView(row)
-                    }
-                }
-                .onKeyPress(.return) {
-                    guard let id = model.selection, model.node(id)?.isDirectory == true
-                    else { return .ignored }
-                    model.drill(id); return .handled
-                }
-                .accessibilityLabel("Contents of the focused folder, largest first")
-            }
-            Divider()
-            selectionDetail
-        }
     }
 
     private func rowView(_ row: DiskUsageRow) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: row.isDirectory ? "folder.fill" : "doc")
-                .foregroundStyle(row.isDirectory ? Color.accentColor : Color.secondary)
-                .frame(width: 18)
+            Image(
+                systemName: row.kind == .smallFiles
+                    ? "square.stack.3d.down.right" : row.isDirectory ? "folder.fill" : "doc"
+            )
+            .foregroundStyle(row.isDirectory ? Color.accentColor : Color.secondary)
+            .frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.name).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 5) {
+                    Text(row.name).lineLimit(1).truncationMode(.middle)
+                        .strikethrough(row.movedToTrash)
+                        .foregroundStyle(row.movedToTrash ? .secondary : .primary)
+                    if let label = row.label { VerdictChip(label: label) }
+                    if row.levoDisagrees {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
+                            .foregroundStyle(.red)
+                            .help("Levo would remove this; the review keeps or holds it")
+                            .accessibilityLabel("Levo disagrees")
+                    }
+                    if row.inBasket {
+                        Image(systemName: "trash.circle.fill").font(.caption)
+                            .foregroundStyle(.blue).help("In the cleanup basket")
+                            .accessibilityLabel("In cleanup basket")
+                    }
+                }
+                if let subtitle = row.subtitle {
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
                 ProgressView(value: row.fraction).controlSize(.mini)
             }
             Text(row.fraction.formatted(.percent.precision(.fractionLength(0...1))))
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             Text(formattedBytes(row.bytes)).monospacedDigit()
                 .frame(minWidth: 62, alignment: .trailing)
-            if row.isDirectory {
+            if row.isDirectory && row.kind == .entry && model.listMode == .contents {
                 Button {
                     model.drill(row.id)
                 } label: {
@@ -613,7 +973,11 @@ struct DiskUsageView: View {
         }
         .contentShape(Rectangle())
         .simultaneousGesture(
-            TapGesture(count: 2).onEnded { if row.isDirectory { model.drill(row.id) } }
+            TapGesture(count: 2).onEnded {
+                if row.isDirectory && row.kind == .entry && model.listMode == .contents {
+                    model.drill(row.id)
+                }
+            }
         )
         .accessibilityElement(children: .combine)
         .accessibilityValue(
@@ -623,25 +987,187 @@ struct DiskUsageView: View {
 
     @ViewBuilder private var selectionDetail: some View {
         if let node = model.selectedNode {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(node.name).font(.subheadline.weight(.semibold))
-                    .lineLimit(1).truncationMode(.middle)
-                Text(node.path).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                Text(
-                    "On disk \(formattedBytes(node.allocatedBytes)) · File size \(formattedBytes(node.logicalBytes))"
-                )
-                .font(.caption).monospacedDigit()
-                Button(node.isDirectory ? "Browse in FinderSearch" : "Browse Containing Folder") {
-                    browse(node.id)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(node.name).font(.subheadline.weight(.semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(StorageRules.logicalPath(node.path)).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                    Text(sizeLine(node)).font(.caption).monospacedDigit()
+                    if let sharing = sharingNote(node) {
+                        Text(sharing).font(.caption).foregroundStyle(.secondary)
+                    }
+                    labelDetail(node)
+                    if let finding = model.levoFinding(for: node.id) {
+                        Text("\(finding.recommendationText) — “\(finding.title)”, \(finding.group.isEmpty ? "no group" : finding.group). \(finding.comesBackText).")
+                            .font(.caption)
+                            .foregroundStyle(
+                                finding.wantsRemoval && model.label(for: node.id)?.verdict != .removable
+                                    ? .red : .secondary)
+                    }
+                    if node.kind != .smallFiles && node.parentID != nil { decisionButtons(node) }
+                    HStack {
+                        Button(node.isDirectory ? "Browse in FinderSearch" : "Browse Containing Folder") {
+                            browse(node.id)
+                        }
+                        if node.kind != .smallFiles && node.parentID != nil {
+                            basketButton(node)
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
+            .frame(maxHeight: 280)
         } else {
-            Text("Select an item to see where it is and browse to it.")
+            Text("Select an item to see what the review says about it, decide, or add it to the cleanup basket.")
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        }
+    }
+
+    private func sizeLine(_ node: DiskUsageNode) -> String {
+        var text = "On disk \(formattedBytes(node.allocatedBytes)) · File size \(formattedBytes(node.logicalBytes))"
+        if node.descendantCount > 0 {
+            text += " · \(node.descendantCount.formatted()) \(node.kind == .smallFiles ? "files" : "items inside")"
+        }
+        return text
+    }
+
+    private func sharingNote(_ node: DiskUsageNode) -> String? {
+        switch node.sharing {
+        case .none: return nil
+        case .hardLinkCopy: return "Another hard link to a file counted elsewhere: removing this frees nothing."
+        case .cloneCopy: return "A clone of a file counted elsewhere: its blocks are shared, so removing it frees almost nothing."
+        case .cloneOriginal: return "Clones of this file exist elsewhere: removing only this one frees almost nothing."
+        case .partlyShared: return "Shares some blocks with another file, so removing it frees less than its size."
+        }
+    }
+
+    @ViewBuilder private func labelDetail(_ node: DiskUsageNode) -> some View {
+        if let label = model.label(for: node.id) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: label.verdict.symbol).foregroundStyle(label.verdict.color)
+                    Text("\(label.verdict.title) — \(label.title)").font(.caption.weight(.semibold))
+                }
+                Text(label.reason).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            Text("Unlabelled: no rule recognises this, so it is never offered for removal.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func decisionButtons(_ node: DiskUsageNode) -> some View {
+        let current = model.decision(for: node.id)?.verdict
+        return HStack(spacing: 6) {
+            Text("Your call:").font(.caption).foregroundStyle(.secondary)
+            ForEach(StorageVerdict.allCases, id: \.self) { verdict in
+                Button(verdict.title) { model.decide(current == verdict ? nil : verdict, for: node.id) }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .tint(current == verdict ? verdict.color : nil)
+                    .help(current == verdict ? "Clear your decision" : "Mark \(verdict.title)")
+            }
+        }
+        .disabled(model.decisions.error != nil)
+    }
+
+    @ViewBuilder private func basketButton(_ node: DiskUsageNode) -> some View {
+        if model.basket.contains(node.id) {
+            Button("Remove from Cleanup") { model.removeFromBasket(node.id) }
+        } else {
+            let blocker = model.removalBlocker(for: node.id)
+            Button("Add to Cleanup") { model.addToBasket([node.id]) }
+                .disabled(blocker != nil)
+                .help(blocker ?? "Put this in the cleanup basket")
+        }
+    }
+
+    // MARK: Cleanup basket
+
+    private var basketSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Cleanup").font(.title2.weight(.semibold))
+                Spacer()
+                Text("\(model.basket.count) items · \(formattedBytes(model.basketBytes)) on disk")
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+            if model.basket.isEmpty {
+                ContentUnavailableView(
+                    "Nothing Picked", systemImage: "trash",
+                    description: Text("Pick items from the Removable list, or select one and choose Add to Cleanup."))
+                .frame(maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(model.basket, id: \.self) { id in
+                        if let node = model.node(id) {
+                            HStack {
+                                Image(systemName: node.isDirectory ? "folder.fill" : "doc")
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 5) {
+                                        Text(node.name).lineLimit(1)
+                                        if let label = model.label(for: id) { VerdictChip(label: label) }
+                                    }
+                                    Text(StorageRules.logicalPath(node.path)).font(.caption2)
+                                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                    if let label = model.label(for: id) {
+                                        Text(label.reason).font(.caption2).foregroundStyle(.tertiary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                                Text(formattedBytes(node.allocatedBytes)).monospacedDigit()
+                                Button {
+                                    model.removeFromBasket(id)
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless).help("Take this out of the basket")
+                            }
+                        }
+                    }
+                }
+            }
+            Text(
+                "Moving to the Trash is recoverable: Undo, or Put Back in Finder, restores items. The space comes back only when you empty the Trash. Each item is checked against the scan before it moves; anything changed since is left alone."
+            )
+            .font(.caption).foregroundStyle(.secondary)
+            if let message = model.actionMessage {
+                Text(message).font(.caption).textSelection(.enabled)
+                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            }
+            HStack {
+                Button("Empty Basket") { model.clearBasket() }.disabled(model.basket.isEmpty)
+                if fileActions != nil && !model.trashed.isEmpty {
+                    Button("Undo Move to Trash") { fileActions?.undo(); model.noteUndo() }
+                        .help("Puts the last moved items back where they were")
+                }
+                Spacer()
+                Button("Done") { showingBasket = false }.keyboardShortcut(.cancelAction)
+                Button("Move to Trash…") { confirmingTrash = true }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.basket.isEmpty || fileActions == nil || model.trashing)
+                    .help(fileActions == nil ? "Open Storage from a browser window to move files" : "Move these items to the Trash")
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 620, idealWidth: 700, minHeight: 420, idealHeight: 520)
+        .confirmationDialog(
+            "Move \(model.basket.count) items (\(formattedBytes(model.basketBytes))) to the Trash?",
+            isPresented: $confirmingTrash
+        ) {
+            Button("Move to Trash", role: .destructive) {
+                if let fileActions { model.moveBasketToTrash(using: fileActions) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Each item is checked again first. You can undo this, and nothing is deleted until you empty the Trash.")
         }
     }
 
@@ -686,7 +1212,7 @@ struct DiskUsageView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text(
-                    "On Disk counts allocated blocks. APFS clones and shared blocks are counted for every file that uses them, so a total here is not the space deleting it would free."
+                    "On Disk counts allocated blocks. Hard links and full APFS clones are counted once; clones edited after copying, snapshots and purgeable space are not accounted for, so a total here can differ from the space deleting it frees. Files under 1 MB are grouped, and folders under 1 MB are summarised."
                 )
                 .font(.caption2).foregroundStyle(.tertiary)
             }

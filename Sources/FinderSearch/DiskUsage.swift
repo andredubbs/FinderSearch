@@ -23,6 +23,29 @@ enum DiskUsageMetric: String, CaseIterable {
 /// allocation. Directories contribute no logical bytes of their own: `st_size` of a
 /// directory is an implementation detail of the filesystem, not file content.
 struct DiskUsageNode: Identifiable, Sendable {
+    /// What a node stands for.
+    enum Kind: UInt8, Sendable {
+        /// A real file or folder at `path`.
+        case entry
+        /// Small files of the parent folder counted together; `path` is the parent's.
+        case smallFiles
+        /// A small folder whose contents were counted but not kept as nodes.
+        case collapsed
+    }
+
+    /// How a file's blocks relate to other files.
+    enum Sharing: UInt8, Sendable {
+        case none
+        /// Another hard link to a file already counted: no bytes here.
+        case hardLinkCopy
+        /// A full APFS clone of a file already counted: its blocks are counted there.
+        case cloneCopy
+        /// Counted here, and other full clones share these blocks.
+        case cloneOriginal
+        /// The file shares some blocks with another file (a clone that was later edited).
+        case partlyShared
+    }
+
     let id: Int
     let parentID: Int?
     let path: String
@@ -33,10 +56,25 @@ struct DiskUsageNode: Identifiable, Sendable {
     /// Child node ids, largest allocated bytes first; ties by logical bytes, then by
     /// byte-wise name order. Views sorting by another metric must reorder themselves.
     fileprivate(set) var children: [Int]
+    fileprivate(set) var kind: Kind
+    fileprivate(set) var sharing: Sharing
+    /// Entries this node stands for beneath it: every scanned entry under a folder, or
+    /// the number of files in a small-files group.
+    fileprivate(set) var descendantCount: UInt32
+    /// Markers from the folder's own entries, and from everything beneath it.
+    fileprivate(set) var markers: StorageMarkers
+    fileprivate(set) var subtreeMarkers: StorageMarkers
+    /// `StorageRule.id` of the rule that matched this folder during the scan, 0 for none.
+    fileprivate(set) var ruleID: UInt8
+    /// Inode seen by the scan (0 for groups), so an action can confirm the item is unchanged.
+    let inode: UInt64
 
     init(
         id: Int, parentID: Int?, path: String, name: String, isDirectory: Bool,
-        logicalBytes: UInt64, allocatedBytes: UInt64, children: [Int]
+        logicalBytes: UInt64, allocatedBytes: UInt64, children: [Int],
+        kind: Kind = .entry, sharing: Sharing = .none, descendantCount: UInt32 = 0,
+        markers: StorageMarkers = [], subtreeMarkers: StorageMarkers = [], ruleID: UInt8 = 0,
+        inode: UInt64 = 0
     ) {
         self.id = id
         self.parentID = parentID
@@ -46,7 +84,44 @@ struct DiskUsageNode: Identifiable, Sendable {
         self.logicalBytes = logicalBytes
         self.allocatedBytes = allocatedBytes
         self.children = children
+        self.kind = kind
+        self.sharing = sharing
+        self.descendantCount = descendantCount
+        self.markers = markers
+        self.subtreeMarkers = subtreeMarkers
+        self.ruleID = ruleID
+        self.inode = inode
     }
+
+    /// The rule the scan matched for this folder, if any.
+    var rule: StorageRule? { StorageRules.rule(ruleID) }
+}
+
+/// How much detail a scan keeps. Totals are exact either way; only how many
+/// nodes are kept changes, which bounds memory on disks with millions of files.
+struct DiskScanOptions: Sendable {
+    /// Files smaller than this (by both measures) are counted into one
+    /// "smaller files" node per folder instead of getting a node each.
+    var foldFilesBelow: UInt64 = 0
+    /// Folders whose whole contents are smaller than this keep their totals but
+    /// drop their descendant nodes once scanned. The scan root is never collapsed.
+    var collapseFoldersBelow: UInt64 = 0
+    /// Folders are no longer entered once this many nodes exist; they are reported as skipped.
+    var maxNodes = Int.max
+    /// Match `StorageRules` against every folder.
+    var classify = false
+    /// Home folder the rules interpret paths against.
+    var home = NSHomeDirectory()
+    /// Threads listing folders ahead of the walk. Folder metadata reads wait on the
+    /// disk, so several in flight keep an SSD busy (DaisyDisk scans concurrently too).
+    var listingWorkers = 6
+
+    /// Every entry kept, nothing classified: what tests of the raw walk expect.
+    static let exact = DiskScanOptions()
+    /// What the Storage window uses: whole-disk scans stay within a few hundred MB.
+    static let storage = DiskScanOptions(
+        foldFilesBelow: 1 << 20, collapseFoldersBelow: 1 << 20, maxNodes: 6_000_000,
+        classify: true)
 }
 
 /// Result of one scan.
@@ -59,7 +134,10 @@ struct DiskUsageNode: Identifiable, Sendable {
 ///   `availableBytes` come from the volume itself and will not equal the scanned total.
 ///   The difference is not reclaimable space and must not be presented as such.
 /// - Hard-linked files are counted once (first link in deterministic path order); the
-///   other links appear as zero-byte nodes.
+///   other links appear as zero-byte nodes. Full APFS clones (same clone id) are treated
+///   the same way for allocated bytes; their logical bytes still count, since each copy
+///   holds that content. Clones edited after cloning share only some blocks, which file
+///   metadata cannot measure; they are marked `partlyShared` and counted in full.
 /// - Transparently compressed (decmpfs) files report their compressed `st_blocks` but their
 ///   uncompressed `st_size`, so logical may be much larger than allocated.
 /// - Cloud placeholders (`SF_DATALESS`) are never hydrated; placeholder folders are not
@@ -127,13 +205,16 @@ enum DiskUsageScanner {
     /// `willEnumerate` runs with a queued directory's path just before it is opened; it is a
     /// seam for tests that mutate the tree mid-scan.
     static func scan(
-        root: URL, control: DiskScanControl,
+        root: URL, control: DiskScanControl, options: DiskScanOptions = .exact,
         progress: @escaping @Sendable (DiskScanProgress) -> Void,
         willEnumerate: (@Sendable (String) -> Void)? = nil
     ) async throws -> DiskUsageSnapshot {
         try await BackgroundWork.run {
-            try DiskTreeWalker(control: control, progress: progress, willEnumerate: willEnumerate)
-                .run(root: root)
+            try DiskTreeWalker(
+                control: control, options: options, progress: progress,
+                willEnumerate: willEnumerate
+            )
+            .run(root: root)
         }
     }
 }
@@ -150,6 +231,9 @@ private struct EntryRecord {
     var size: UInt64
     var allocated: UInt64
     var flags: UInt32
+    var cloneID: UInt64 = 0
+    var cloneRefs: UInt32 = 0
+    var extendedFlags: UInt64 = 0
 }
 
 private struct PendingDirectory {
@@ -160,6 +244,14 @@ private struct PendingDirectory {
     /// Identity the parent listing reported; re-checked after opening.
     let device: dev_t
     let inode: UInt64
+    /// Some ancestor (not this folder) holds a `.git` entry.
+    let insideProject: Bool
+}
+
+private enum WalkStep {
+    case visit(PendingDirectory)
+    /// Every descendant of `id` has been visited; its descendants are `nodes[start...]`.
+    case finish(id: Int, start: Int, insideProject: Bool)
 }
 
 /// Iterative depth-first walker: deep trees cost heap, not stack, and only one directory
@@ -170,14 +262,21 @@ private final class DiskTreeWalker {
     private static let progressInterval: UInt64 = 100_000_000
 
     private let control: DiskScanControl
+    private let options: DiskScanOptions
     private let progress: @Sendable (DiskScanProgress) -> Void
     private let willEnumerate: (@Sendable (String) -> Void)?
 
     private var nodes: [DiskUsageNode] = []
     private var rootDevice: dev_t = 0
     private var rootFD: Int32 = -1
-    /// Every node but the root is a scanned entry.
-    private var entries: Int { nodes.count - 1 }
+    /// Entries read beneath the root, whether or not they kept a node.
+    private var entries = 0
+    private var reachedNodeLimit = false
+    /// Clone ids of fully cloned files already counted.
+    private var seenClones = Set<UInt64>()
+    /// Lists folders ahead of the walk on worker threads. Off when a test hooks
+    /// `willEnumerate`, since it must run before the folder is opened.
+    private var prefetcher: ListingPrefetcher?
     private var skipped = 0
     private var issues: [String] = []
     /// Inodes of multiply linked files already counted. All files share the root's device
@@ -188,10 +287,12 @@ private final class DiskTreeWalker {
     private var lastProgress: UInt64 = 0
 
     init(
-        control: DiskScanControl, progress: @escaping @Sendable (DiskScanProgress) -> Void,
+        control: DiskScanControl, options: DiskScanOptions,
+        progress: @escaping @Sendable (DiskScanProgress) -> Void,
         willEnumerate: (@Sendable (String) -> Void)?
     ) {
         self.control = control
+        self.options = options
         self.progress = progress
         self.willEnumerate = willEnumerate
     }
@@ -256,7 +357,8 @@ private final class DiskTreeWalker {
             DiskUsageNode(
                 id: 0, parentID: nil, path: rootPath,
                 name: URL(fileURLWithPath: rootPath).lastPathComponent, isDirectory: true,
-                logicalBytes: 0, allocatedBytes: Self.allocated(info), children: []))
+                logicalBytes: 0, allocatedBytes: Self.allocated(info), children: [],
+                inode: info.st_ino))
 
         var volume = statfs()
         var capacity: UInt64?
@@ -267,12 +369,38 @@ private final class DiskTreeWalker {
         }
 
         reportProgress(force: true, path: rootPath)
-        var stack = [PendingDirectory(id: 0, relative: [], device: info.st_dev, inode: info.st_ino)]
-        while let item = stack.popLast() {
+        let rootInsideProject = options.classify && Self.ancestorHasGit(rootPath)
+        var stack: [WalkStep] = [
+            .visit(
+                PendingDirectory(
+                    id: 0, relative: [], device: info.st_dev, inode: info.st_ino,
+                    insideProject: rootInsideProject))
+        ]
+        if willEnumerate == nil {
+            let fd = rootFD
+            prefetcher = ListingPrefetcher(workers: options.listingWorkers) {
+                DirectoryLister.list(rootFD: fd, $0)
+            }
+        }
+        defer { prefetcher?.stop(); prefetcher = nil }
+        while let step = stack.popLast() {
             try checkCancellation()
-            let children = try enumerate(item)
-            stack.append(contentsOf: children.reversed())
-            reportProgress(force: false, path: nodes[item.id].path)
+            switch step {
+            case .visit(let item):
+                let start = nodes.count
+                let children = try enumerate(item)
+                prefetcher?.submit(children.reversed())
+                stack.append(.finish(id: item.id, start: start, insideProject: item.insideProject))
+                stack.append(contentsOf: children.reversed().map { .visit($0) })
+                reportProgress(force: false, path: nodes[item.id].path)
+            case .finish(let id, let start, let insideProject):
+                finish(id: id, start: start, insideProject: insideProject)
+            }
+        }
+        if reachedNodeLimit {
+            issues.insert(
+                "Stopped opening more folders after \(options.maxNodes.formatted()) items to keep memory bounded; totals cover what was scanned.",
+                at: 0)
         }
 
         try aggregate()
@@ -292,101 +420,33 @@ private final class DiskTreeWalker {
         UInt64(max(info.st_blocks, 0)) &* 512
     }
 
-    /// Opens `relative` one component at a time with `O_NOFOLLOW`, so no symlink anywhere
-    /// on the way is followed. Returns -1 with `errno` set on failure.
-    private func openDirectory(_ relative: [CChar]) -> Int32 {
-        if relative.isEmpty { return openat(rootFD, ".", Self.openFlags) }
-        return relative.withUnsafeBufferPointer { buffer in
-            var current = rootFD
-            var offset = 0
-            while offset < buffer.count {
-                let component = buffer.baseAddress! + offset
-                let next = openat(current, component, Self.openFlags)
-                let failure = errno
-                if current != rootFD { close(current) }
-                if next < 0 {
-                    errno = failure
-                    return -1
-                }
-                current = next
-                offset += strlen(component) + 1
-            }
-            return current
-        }
-    }
-
-    /// Reads one directory, appends its children as nodes, and returns subdirectories to visit
-    /// in deterministic (byte-wise name) order.
+    /// Reads one folder (usually already listed by a prefetch worker) and reports what
+    /// could not be read.
     private func enumerate(_ item: PendingDirectory) throws -> [PendingDirectory] {
         let parentPath = nodes[item.id].path
         if item.id != 0 { willEnumerate?(parentPath) }
-        let fd = openDirectory(item.relative)
-        guard fd >= 0 else {
-            let code = errno
+        try checkCancellation()
+        let listing = prefetcher?.take(item) ?? DirectoryLister.list(rootFD: rootFD, item)
+        switch listing.outcome {
+        case .openFailed(let code):
             if item.id == 0 { throw DiskUsageScanError.unreadableRoot(path: parentPath, code: code) }
             let reason = (code == ELOOP || code == ENOTDIR || code == ENOENT)
                 ? "changed during the scan" : describe(code)
             skip("Cannot read \(parentPath): \(reason)")
             return []
-        }
-        var opened = stat()
-        guard fstat(fd, &opened) == 0, opened.st_dev == item.device, opened.st_ino == item.inode
-        else {
-            close(fd)
+        case .replaced:
             skip("Skipped \(parentPath): replaced during the scan.")
             return []
+        case .listed:
+            break
         }
-        guard let dir = fdopendir(fd) else {
-            let code = errno
-            close(fd)
-            if item.id == 0 { throw DiskUsageScanError.unreadableRoot(path: parentPath, code: code) }
-            skip("Cannot read \(parentPath): \(describe(code))")
-            return []
+        names = listing.names
+        records = listing.records
+        for failure in listing.entryFailures {
+            skip("Cannot read \(parentPath)/\(failure.name): \(describe(failure.code))")
         }
-        defer { closedir(dir) }
-        names.removeAll(keepingCapacity: true)
-        records.removeAll(keepingCapacity: true)
-
-        var listError: Int32 = 0
-        while true {
-            errno = 0
-            guard let entry = readdir(dir) else {
-                listError = errno
-                break
-            }
-            try checkCancellation()
-            let length = Int(entry.pointee.d_namlen)
-            var failure: (code: Int32, name: String)?
-            withUnsafePointer(to: &entry.pointee.d_name) { tuple in
-                tuple.withMemoryRebound(to: CChar.self, capacity: length + 1) { name in
-                    if (length == 1 && name[0] == 46)
-                        || (length == 2 && name[0] == 46 && name[1] == 46)
-                    {
-                        return
-                    }
-                    var info = stat()
-                    guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                        failure = (errno, String(cString: name))
-                        return
-                    }
-                    records.append(
-                        EntryRecord(
-                            nameStart: names.count, nameLength: length, mode: info.st_mode,
-                            device: info.st_dev, inode: info.st_ino, links: info.st_nlink,
-                            size: UInt64(max(info.st_size, 0)), allocated: Self.allocated(info),
-                            flags: info.st_flags))
-                    names.append(
-                        contentsOf: UnsafeBufferPointer(
-                            start: UnsafeRawPointer(name).assumingMemoryBound(to: UInt8.self),
-                            count: length))
-                }
-            }
-            if let failure {
-                skip("Cannot read \(parentPath)/\(failure.name): \(describe(failure.code))")
-            }
-        }
-        if listError != 0 {
-            skip("Listing of \(parentPath) is incomplete: \(describe(listError))")
+        if listing.listError != 0 {
+            skip("Listing of \(parentPath) is incomplete: \(describe(listing.listError))")
         }
 
         var order = Array(0..<records.count)
@@ -411,39 +471,86 @@ private final class DiskTreeWalker {
         childIDs.reserveCapacity(order.count)
         var subdirectories: [PendingDirectory] = []
         let prefix = parentPath == "/" ? "/" : parentPath + "/"
+        var markers: StorageMarkers = []
+        var foldedCount: UInt32 = 0
+        var foldedLogical: UInt64 = 0
+        var foldedAllocated: UInt64 = 0
+        let childInsideProject: Bool
+        if options.classify {
+            for record in records {
+                let nameBytes = names[record.nameStart..<record.nameStart + record.nameLength]
+                markers.formUnion(
+                    StorageMarkers.from(
+                        entryName: String(decoding: nameBytes, as: UTF8.self),
+                        isDirectory: record.mode & S_IFMT == S_IFDIR))
+            }
+            nodes[item.id].markers = markers
+            childInsideProject = item.insideProject || markers.contains(.git)
+        } else {
+            childInsideProject = false
+        }
         for index in order {
             try checkCancellation()
             let record = records[index]
+            entries += 1
             let nameBytes = names[record.nameStart..<record.nameStart + record.nameLength]
-            let name = String(decoding: nameBytes, as: UTF8.self)
-            let path = prefix + name
             let isDirectory = record.mode & S_IFMT == S_IFDIR
             var logical: UInt64 = 0
             var allocated: UInt64 = 0
             var descend = false
+            var sharing = DiskUsageNode.Sharing.none
 
             if isDirectory {
+                let path = prefix + String(decoding: nameBytes, as: UTF8.self)
                 if record.device != rootDevice {
                     skip("Skipped mount point \(path) (different volume).")
                 } else if record.flags & UInt32(SF_DATALESS) != 0 {
                     skip("Skipped cloud placeholder folder \(path).")
+                } else if nodes.count >= options.maxNodes {
+                    reachedNodeLimit = true
+                    skipped += 1
+                    allocated = record.allocated
                 } else {
                     allocated = record.allocated
                     descend = true
                 }
             } else if record.links > 1 && !seenLinks.insert(record.inode).inserted {
                 // Another link to a file already counted: node exists, bytes do not.
+                sharing = .hardLinkCopy
             } else {
                 logical = record.size
                 allocated = record.allocated
+                if record.cloneRefs > 1 {
+                    if seenClones.insert(record.cloneID).inserted {
+                        sharing = .cloneOriginal
+                    } else {
+                        sharing = .cloneCopy
+                        allocated = 0
+                    }
+                } else if record.extendedFlags & UInt64(EF_MAY_SHARE_BLOCKS) != 0 {
+                    sharing = .partlyShared
+                }
             }
 
+            if !isDirectory, sharing == .none || sharing == .hardLinkCopy,
+                options.foldFilesBelow > 0, logical < options.foldFilesBelow,
+                allocated < options.foldFilesBelow
+            {
+                foldedCount += 1
+                foldedLogical += logical
+                foldedAllocated += allocated
+                if entries & 255 == 0 { reportProgress(force: false, path: parentPath) }
+                continue
+            }
+
+            let name = String(decoding: nameBytes, as: UTF8.self)
             let id = nodes.count
             nodes.append(
                 DiskUsageNode(
-                    id: id, parentID: item.id, path: path, name: name,
+                    id: id, parentID: item.id, path: prefix + name, name: name,
                     isDirectory: isDirectory, logicalBytes: logical,
-                    allocatedBytes: allocated, children: []))
+                    allocatedBytes: allocated, children: [], sharing: sharing,
+                    inode: record.inode))
             childIDs.append(id)
             if descend {
                 var relative = item.relative
@@ -451,23 +558,82 @@ private final class DiskTreeWalker {
                 relative.append(0)
                 subdirectories.append(
                     PendingDirectory(
-                        id: id, relative: relative, device: record.device, inode: record.inode))
+                        id: id, relative: relative, device: record.device, inode: record.inode,
+                        insideProject: childInsideProject))
             }
             if entries & 255 == 0 { reportProgress(force: false, path: parentPath) }
+        }
+        if foldedCount > 0 {
+            let id = nodes.count
+            let label = foldedCount == 1 ? "1 smaller file" : "\(foldedCount.formatted()) smaller files"
+            nodes.append(
+                DiskUsageNode(
+                    id: id, parentID: item.id, path: parentPath, name: label,
+                    isDirectory: false, logicalBytes: foldedLogical,
+                    allocatedBytes: foldedAllocated, children: [], kind: .smallFiles,
+                    descendantCount: foldedCount))
+            childIDs.append(id)
         }
         nodes[item.id].children = childIDs
         return subdirectories
     }
 
-    /// Children always get larger ids than their parent, so one reverse pass rolls every
-    /// subtree total up to the root without recursion. Then children are ordered.
-    private func aggregate() throws {
-        for id in stride(from: nodes.count - 1, to: 0, by: -1) {
-            if id & 4095 == 0 { try checkCancellation() }
-            let parent = nodes[id].parentID!
-            nodes[parent].logicalBytes += nodes[id].logicalBytes
-            nodes[parent].allocatedBytes += nodes[id].allocatedBytes
+    /// Post-order step for one folder: roll its children's totals into it, match the
+    /// storage rules now that everything beneath it is known, and drop its descendant
+    /// nodes if the whole folder is small.
+    private func finish(id: Int, start: Int, insideProject: Bool) {
+        var node = nodes[id]
+        var subtree: StorageMarkers = []
+        var count: UInt32 = 0
+        for child in node.children {
+            let childNode = nodes[child]
+            node.logicalBytes &+= childNode.logicalBytes
+            node.allocatedBytes &+= childNode.allocatedBytes
+            subtree.formUnion(childNode.markers)
+            subtree.formUnion(childNode.subtreeMarkers)
+            if let rule = childNode.rule, rule.protection == .strict { subtree.insert(.containsProtected) }
+            switch childNode.kind {
+            case .smallFiles: count &+= childNode.descendantCount
+            case .entry, .collapsed: count &+= 1 &+ childNode.descendantCount
+            }
         }
+        node.subtreeMarkers = subtree
+        node.descendantCount = count
+        if options.classify {
+            let parentMarkers = node.parentID.map { nodes[$0].markers } ?? []
+            let rule = StorageRules.match(
+                StorageRuleInput(
+                    path: StorageRules.logicalPath(node.path), name: node.name,
+                    markers: node.markers, subtreeMarkers: subtree,
+                    parentMarkers: parentMarkers, insideProject: insideProject,
+                    home: options.home))
+            node.ruleID = rule?.id ?? 0
+        }
+        if id != 0, options.collapseFoldersBelow > 0, !node.children.isEmpty,
+            node.allocatedBytes < options.collapseFoldersBelow,
+            node.logicalBytes < options.collapseFoldersBelow, start <= nodes.count
+        {
+            nodes.removeLast(nodes.count - start)
+            node.children = []
+            node.kind = .collapsed
+        }
+        nodes[id] = node
+    }
+
+    /// True when a folder above `path` holds a `.git` entry.
+    private static func ancestorHasGit(_ path: String) -> Bool {
+        var current = (path as NSString).deletingLastPathComponent
+        while !current.isEmpty && current != "/" {
+            var info = stat()
+            if lstat(current + "/.git", &info) == 0 { return true }
+            current = (current as NSString).deletingLastPathComponent
+        }
+        return false
+    }
+
+
+    /// Totals were rolled up as each folder finished; this orders every folder's children.
+    private func aggregate() throws {
         for id in nodes.indices where nodes[id].children.count > 1 {
             try checkCancellation()
             var children = nodes[id].children
@@ -486,6 +652,231 @@ private final class DiskTreeWalker {
                 return a < b
             }
             nodes[id].children = children
+        }
+    }
+}
+
+
+// MARK: - Bulk listing
+
+/// One folder's entries, read with `getattrlistbulk`: name, type, device, flags,
+/// file id, link count, sizes and APFS clone identity come back in batches, so a
+/// folder costs a few system calls instead of one `stat` per entry. This follows
+/// the attribute set DaisyDisk's scanner requests (see re-lab storage-suite REA).
+private struct DirectoryListing: Sendable {
+    enum Outcome: Sendable {
+        case listed
+        case openFailed(Int32)
+        /// The path now leads to a different folder than the parent listing reported.
+        case replaced
+    }
+
+    var outcome: Outcome
+    var records: [EntryRecord] = []
+    var names: [UInt8] = []
+    var entryFailures: [(name: String, code: Int32)] = []
+    var listError: Int32 = 0
+}
+
+extension EntryRecord: @unchecked Sendable {}
+
+private enum DirectoryLister {
+    // O_NOFOLLOW_ANY refuses a symlink anywhere in the path (it cannot be combined with O_NOFOLLOW).
+    static let openFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
+    static let bufferSize = 64 * 1024
+
+    private static func request() -> attrlist {
+        var list = attrlist()
+        list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        list.commonattr =
+            attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_NAME)
+            | attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_OBJTYPE)
+            | attrgroup_t(ATTR_CMN_FLAGS) | attrgroup_t(ATTR_CMN_FILEID)
+            | attrgroup_t(ATTR_CMN_ERROR)
+        list.dirattr = attrgroup_t(ATTR_DIR_ALLOCSIZE)
+        list.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
+        list.forkattr = attrgroup_t(
+            ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT)
+        return list
+    }
+
+    /// Thread-safe: touches only its own descriptor and buffers.
+    static func list(rootFD: Int32, _ item: PendingDirectory) -> DirectoryListing {
+        // One open per folder: the relative path with every symlink refused.
+        var path: [CChar] = []
+        if item.relative.isEmpty {
+            path = [46, 0]
+        } else {
+            path = item.relative.dropLast().map { $0 == 0 ? 47 : $0 } + [0]
+        }
+        let fd = openat(rootFD, path, openFlags)
+        guard fd >= 0 else { return DirectoryListing(outcome: .openFailed(errno)) }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_dev == item.device, opened.st_ino == item.inode
+        else { return DirectoryListing(outcome: .replaced) }
+
+        var listing = DirectoryListing(outcome: .listed)
+        var attributes = request()
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
+        defer { buffer.deallocate() }
+        while true {
+            let count = getattrlistbulk(
+                fd, &attributes, buffer, bufferSize, UInt64(FSOPT_ATTR_CMN_EXTENDED))
+            if count == 0 { break }
+            if count < 0 {
+                listing.listError = errno
+                break
+            }
+            var entry = UnsafeRawPointer(buffer)
+            for _ in 0..<count {
+                let length = Int(entry.loadUnaligned(as: UInt32.self))
+                parse(entry, into: &listing)
+                entry += length
+            }
+        }
+        return listing
+    }
+
+    private static func parse(_ entry: UnsafeRawPointer, into listing: inout DirectoryListing) {
+        var offset = 4
+        let returned = entry.loadUnaligned(fromByteOffset: offset, as: attribute_set_t.self)
+        offset += MemoryLayout<attribute_set_t>.size
+        func take<T>(_ type: T.Type) -> T {
+            defer { offset += MemoryLayout<T>.size }
+            return entry.loadUnaligned(fromByteOffset: offset, as: T.self)
+        }
+        let common = returned.commonattr
+        var namePointer: UnsafePointer<UInt8>?
+        var nameLength = 0
+        if common & attrgroup_t(ATTR_CMN_NAME) != 0 {
+            let reference = take(attrreference_t.self)
+            let start = offset - MemoryLayout<attrreference_t>.size + Int(reference.attr_dataoffset)
+            namePointer = (entry + start).assumingMemoryBound(to: UInt8.self)
+            nameLength = max(Int(reference.attr_length) - 1, 0)  // drop the NUL
+            if let name = namePointer { nameLength = min(nameLength, strnlen(UnsafeRawPointer(name).assumingMemoryBound(to: CChar.self), nameLength)) }
+        }
+        let device = common & attrgroup_t(ATTR_CMN_DEVID) != 0 ? take(dev_t.self) : 0
+        let objectType = common & attrgroup_t(ATTR_CMN_OBJTYPE) != 0 ? take(fsobj_type_t.self) : 0
+        let flags = common & attrgroup_t(ATTR_CMN_FLAGS) != 0 ? take(UInt32.self) : 0
+        let fileID = common & attrgroup_t(ATTR_CMN_FILEID) != 0 ? take(UInt64.self) : 0
+        let error = common & attrgroup_t(ATTR_CMN_ERROR) != 0 ? take(UInt32.self) : 0
+        guard let namePointer, nameLength > 0 else { return }
+        let nameBytes = UnsafeBufferPointer(start: namePointer, count: nameLength)
+        if error != 0 {
+            listing.entryFailures.append(
+                (String(decoding: nameBytes, as: UTF8.self), Int32(bitPattern: error)))
+            return
+        }
+        var allocated: UInt64 = 0
+        var size: UInt64 = 0
+        var links: UInt32 = 1
+        if returned.dirattr & attrgroup_t(ATTR_DIR_ALLOCSIZE) != 0 {
+            allocated = UInt64(max(take(off_t.self), 0))
+        }
+        let file = returned.fileattr
+        if file & attrgroup_t(ATTR_FILE_LINKCOUNT) != 0 { links = take(UInt32.self) }
+        if file & attrgroup_t(ATTR_FILE_ALLOCSIZE) != 0 { allocated = UInt64(max(take(off_t.self), 0)) }
+        if file & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 { size = UInt64(max(take(off_t.self), 0)) }
+        let extended = returned.forkattr
+        let cloneID = extended & attrgroup_t(ATTR_CMNEXT_CLONEID) != 0 ? take(UInt64.self) : 0
+        let extendedFlags = extended & attrgroup_t(ATTR_CMNEXT_EXT_FLAGS) != 0 ? take(UInt64.self) : 0
+        let cloneRefs = extended & attrgroup_t(ATTR_CMNEXT_CLONE_REFCNT) != 0 ? take(UInt32.self) : 0
+
+        let mode: mode_t
+        switch Int(objectType) {
+        case Int(VDIR.rawValue): mode = S_IFDIR
+        case Int(VREG.rawValue): mode = S_IFREG
+        case Int(VLNK.rawValue): mode = S_IFLNK
+        default: mode = S_IFIFO
+        }
+        if mode != S_IFREG { size = mode == S_IFLNK ? size : 0 }
+        listing.records.append(
+            EntryRecord(
+                nameStart: listing.names.count, nameLength: nameLength, mode: mode,
+                device: dev_t(device), inode: fileID, links: nlink_t(links), size: size,
+                allocated: allocated, flags: flags, cloneID: cloneID,
+                cloneRefs: links > 1 ? 0 : cloneRefs, extendedFlags: extendedFlags))
+        listing.names.append(contentsOf: nameBytes)
+    }
+}
+
+/// Lists folders the walk is about to visit on a few worker threads. Jobs are taken
+/// newest first, which matches the depth-first walk. At most `limit` listings are
+/// held at once, so memory stays bounded however wide the tree is.
+private final class ListingPrefetcher: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var pending: [PendingDirectory] = []
+    private var running = Set<Int>()
+    private var done: [Int: DirectoryListing] = [:]
+    private var stopped = false
+    private let limit = 256
+    private let list: @Sendable (PendingDirectory) -> DirectoryListing
+
+    init(workers: Int, list: @escaping @Sendable (PendingDirectory) -> DirectoryListing) {
+        self.list = list
+        for _ in 0..<max(workers, 0) {
+            let thread = Thread { [weak self] in self?.work() }
+            thread.qualityOfService = .userInitiated
+            thread.stackSize = 1 << 20
+            thread.start()
+        }
+    }
+
+    /// Queues folders in reverse visiting order (the next to visit last).
+    func submit<S: Sequence>(_ directories: S) where S.Element == PendingDirectory {
+        condition.lock()
+        for directory in directories where pending.count + running.count + done.count < limit {
+            pending.append(directory)
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func take(_ directory: PendingDirectory) -> DirectoryListing {
+        condition.lock()
+        while true {
+            if let listing = done.removeValue(forKey: directory.id) {
+                condition.unlock()
+                return listing
+            }
+            if let index = pending.lastIndex(where: { $0.id == directory.id }) {
+                pending.remove(at: index)
+                break
+            }
+            guard running.contains(directory.id) else { break }
+            condition.wait()
+        }
+        condition.unlock()
+        return list(directory)
+    }
+
+    func stop() {
+        condition.lock()
+        stopped = true
+        pending.removeAll()
+        done.removeAll()
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func work() {
+        while true {
+            condition.lock()
+            while pending.isEmpty && !stopped { condition.wait() }
+            if stopped {
+                condition.unlock()
+                return
+            }
+            let directory = pending.removeLast()
+            running.insert(directory.id)
+            condition.unlock()
+            let listing = list(directory)
+            condition.lock()
+            running.remove(directory.id)
+            if !stopped { done[directory.id] = listing }
+            condition.broadcast()
+            condition.unlock()
         }
     }
 }

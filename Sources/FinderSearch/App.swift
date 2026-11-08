@@ -103,7 +103,7 @@ import UniformTypeIdentifiers
                 Button("Search") {
                     NotificationCenter.default.post(name: .focusSearch, object: nil)
                 }.keyboardShortcut("f").disabled(diskUsage?.isOpen == true)
-                Button("Analyze Disk Usage…") { diskUsage?.open() }
+                Button("Storage Review…") { diskUsage?.open() }
                     .keyboardShortcut("u", modifiers: [.command, .shift])
                     .disabled(diskUsage == nil || diskUsage?.isOpen == true)
             }
@@ -233,7 +233,7 @@ struct BrowserView: View {
                         openDiskUsage()
                     } label: {
                         Image(systemName: "chart.pie")
-                    }.help("Analyze Disk Usage").accessibilityLabel("Analyze Disk Usage")
+                    }.help("Storage Review: sizes, what to keep and what can go").accessibilityLabel("Storage Review")
                 }
                 ToolbarItem {
                     Menu {
@@ -309,7 +309,25 @@ struct BrowserView: View {
             QuickLookBrowser(model: model)
         }
         .sheet(item: $diskUsageRequest) { request in
-            DiskUsageView(rootURL: request.root) { url in
+            DiskUsageView(
+                rootURL: request.root,
+                fileActions: StorageFileActions(
+                    trash: { urls, done in
+                        guard !model.busy else {
+                            model.error = "Finish the current file operation first."
+                            done([])
+                            return
+                        }
+                        model.perform(urls.map { .trash($0) }, name: "Move to Trash") { moved in
+                            done(
+                                moved.compactMap {
+                                    if case .trash(let url) = $0 { return url }
+                                    return nil
+                                })
+                        }
+                    },
+                    undo: { model.undo() })
+            ) { url in
                 if model.busy {
                     model.error = "Finish the current file operation before browsing to a folder."
                 } else {
