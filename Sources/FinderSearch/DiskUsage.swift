@@ -314,6 +314,10 @@ private final class DiskTreeWalker {
     /// `willEnumerate`, since it must run before the folder is opened.
     private var prefetcher: ListingPrefetcher?
     private var skipped = 0
+    /// Folders an update could not re-read, kept as the saved scan had them.
+    private var keptSaved = 0
+    /// Folders macOS refused to open (privacy protection without Full Disk Access).
+    private var permissionDenied = 0
     private var issues: [String] = []
     /// Inodes of multiply linked files already counted. All files share the root's device
     /// (other devices are never entered), so the inode alone identifies a file.
@@ -436,7 +440,18 @@ private final class DiskTreeWalker {
                 case .fromBaseline(let source):
                     children = try childrenFromBaseline(source, item)
                 case .list:
-                    children = try enumerate(item)
+                    if let listed = try enumerate(item) {
+                        children = listed
+                    } else if let source = item.baselineID, baseline != nil {
+                        // Could not re-read a folder the saved scan has: keep what was saved
+                        // rather than recording it as empty.
+                        keptSaved += 1
+                        copySubtree(source, into: item.id)
+                        reportProgress(force: false, path: nodes[item.id].path)
+                        continue
+                    } else {
+                        children = []
+                    }
                 }
                 prefetcher?.submit(children.reversed().filter { needsListing($0) })
                 stack.append(
@@ -459,6 +474,17 @@ private final class DiskTreeWalker {
         if skipped > issues.count {
             issues.append("\(skipped - issues.count) more issues not listed.")
         }
+        if keptSaved > 0 {
+            issues.insert(
+                "\(keptSaved.formatted()) changed \(keptSaved == 1 ? "folder" : "folders") could not be re-read; \(keptSaved == 1 ? "its size is" : "their sizes are") from the saved scan.",
+                at: 0)
+        }
+        if permissionDenied > 0 {
+            issues.insert(
+                "macOS refused access to \(permissionDenied.formatted()) protected \(permissionDenied == 1 ? "folder" : "folders") (such as Mail or Messages). Give FinderSearch Full Disk Access in System Settings › Privacy & Security to include them.",
+                at: 0)
+        }
+
         reportProgress(force: true, path: rootPath)
         // The final callback may itself have cancelled the scan.
         try checkCancellation()
@@ -474,7 +500,9 @@ private final class DiskTreeWalker {
 
     /// Reads one folder (usually already listed by a prefetch worker) and reports what
     /// could not be read.
-    private func enumerate(_ item: PendingDirectory) throws -> [PendingDirectory] {
+    /// Returns nil when the folder could not be read but may still exist, so an update can
+    /// keep its saved contents; a folder that is gone or replaced lists as empty.
+    private func enumerate(_ item: PendingDirectory) throws -> [PendingDirectory]? {
         let parentPath = nodes[item.id].path
         if item.id != 0 { willEnumerate?(parentPath) }
         try checkCancellation()
@@ -491,7 +519,11 @@ private final class DiskTreeWalker {
                 ? "changed during the scan"
                 : code == EDEADLK ? "a cloud folder not stored on this Mac" : describe(code)
             skip("Cannot read \(parentPath): \(reason)")
-            return []
+            // EPERM is macOS privacy protection (no Full Disk Access); EACCES is
+            // ordinary file permissions, which Full Disk Access does not change.
+            if code == EPERM { permissionDenied += 1 }
+            let gone = code == ELOOP || code == ENOTDIR || code == ENOENT
+            return gone ? [] : nil
         case .replaced:
             skip("Skipped \(parentPath): replaced during the scan.")
             return []
@@ -499,7 +531,7 @@ private final class DiskTreeWalker {
             if item.id == 0 { throw DiskUsageScanError.unreadableRoot(path: parentPath, code: ETIMEDOUT) }
             skip(
                 "Skipped \(parentPath): it did not respond within \(seconds) s (often a stalled cloud, network or virtual folder).")
-            return []
+            return nil
         case .listed:
             break
         }

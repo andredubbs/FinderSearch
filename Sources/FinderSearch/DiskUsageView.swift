@@ -303,7 +303,8 @@ struct StorageFileActions {
         var previous: StorageBaseline?
         if !full {
             status("Loading the saved scan…")
-            if let saved = store.load(rootPath: rootPath), saved.header.settingsKey == key {
+            let saved = store.load(rootPath: rootPath)
+            if let saved, saved.header.settingsKey == key {
                 status("Checking what changed since \(saved.header.scannedAt.formatted(date: .abbreviated, time: .shortened))…")
                 if let changes = StorageChanges.since(
                     saved.header.eventID, journalID: saved.header.journalID, rootPath: rootPath)
@@ -314,6 +315,8 @@ struct StorageFileActions {
                 } else {
                     status("The change history can't be trusted for this scan; reading everything…")
                 }
+            } else if saved != nil {
+                status("The saved scan was made with different rules; reading everything once.")
             } else {
                 status("No saved scan yet: reading everything once. Later opens re-read only what changed.")
             }
@@ -558,7 +561,10 @@ struct StorageFileActions {
     func levoFinding(for id: Int?) -> LevoFinding? { id.flatMap { review?.levoFinding(for: $0) } }
     func removalBlocker(for id: Int) -> String? {
         if trashed.contains(id) { return "Already moved to the Trash." }
-        return review?.removalBlocker(for: id) ?? "The review is not ready."
+        // Not `review?.removalBlocker(for:) ?? …`: that would turn "nothing blocks it"
+        // (nil) into "not ready" and refuse every item.
+        guard let review else { return "The review is not ready." }
+        return review.removalBlocker(for: id)
     }
 
     func decide(_ verdict: StorageVerdict?, for id: Int) {
@@ -753,6 +759,7 @@ struct DiskUsageView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var choosingFolder = false
     @State private var showingIssues = false
+    @State private var showingAbout = false
     @State private var showingBasket = false
     @State private var confirmingTrash = false
 
@@ -798,6 +805,7 @@ struct DiskUsageView: View {
             } label: {
                 Label("Choose Folder…", systemImage: "folder.badge.plus")
             }
+            .labelStyle(.iconOnly)
             .help("Scan another folder")
             Menu {
                 ForEach(model.sources) { source in
@@ -806,6 +814,7 @@ struct DiskUsageView: View {
             } label: {
                 Label("Disks", systemImage: "externaldrive")
             }
+            .fixedSize()
             .disabled(model.sources.isEmpty)
             .help("Scan a mounted disk")
             Divider().frame(height: 18)
@@ -857,6 +866,7 @@ struct DiskUsageView: View {
                             ? "Cleanup" : "Cleanup (\(model.basket.count)) · \(formattedBytes(model.basketBytes))",
                         systemImage: "trash")
                 }
+                .fixedSize()
                 .help("Review the items you picked and move them to the Trash")
             }
             if model.phase == .scanning {
@@ -867,7 +877,8 @@ struct DiskUsageView: View {
                 } label: {
                     Label("Full Rescan", systemImage: "arrow.clockwise")
                 }
-                .help("Scan \(model.root.path) again")
+                .labelStyle(.iconOnly)
+                .help("Full Rescan: read everything under \(model.root.path) again instead of only what changed")
             }
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
         }
@@ -1351,6 +1362,25 @@ struct DiskUsageView: View {
                     Label(note, systemImage: "info.circle")
                         .font(.caption).foregroundStyle(.orange)
                 }
+                if snapshot.issues.contains(where: { $0.contains("Full Disk Access") }) {
+                    HStack(spacing: 6) {
+                        Label(
+                            "macOS blocked some protected folders (Mail, Messages and similar). Their sizes are missing or from the saved scan.",
+                            systemImage: "lock.fill"
+                        )
+                        .foregroundStyle(.orange)
+                        Button("Open Privacy Settings") {
+                            if let url = URL(
+                                string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .help("Give FinderSearch Full Disk Access, then run Full Rescan")
+                    }
+                    .font(.caption)
+                }
                 if snapshot.skippedEntries > 0 || !snapshot.issues.isEmpty {
                     HStack(spacing: 6) {
                         Label(
@@ -1369,15 +1399,13 @@ struct DiskUsageView: View {
                 if let note = model.scanNote {
                     Label(note, systemImage: "clock.arrow.circlepath").font(.caption)
                 }
-                Text(scanSummary(snapshot)).font(.caption).foregroundStyle(.secondary)
-                if let capacity = snapshot.capacityBytes {
-                    Text(volumeSummary(capacity: capacity, available: snapshot.availableBytes))
-                        .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(scanSummary(snapshot)).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Button("About these numbers") { showingAbout = true }
+                        .buttonStyle(.link).font(.caption)
+                        .popover(isPresented: $showingAbout) { aboutNumbers(snapshot) }
                 }
-                Text(
-                    "On Disk counts allocated blocks. Hard links and full APFS clones are counted once; clones edited after copying, snapshots and purgeable space are not accounted for, so a total here can differ from the space deleting it frees. Small files are grouped and small folders summarised (1 MB for a folder scan; 8 MB and 32 MB for a whole disk or home folder) so large scans stay within bounded memory."
-                )
-                .font(.caption2).foregroundStyle(.tertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14).padding(.vertical, 8)
@@ -1395,6 +1423,22 @@ struct DiskUsageView: View {
         if let available { text += " with \(formattedBytes(available)) available" }
         return text
             + ". That is the volume’s own figure. It differs from the scanned total because of unscanned areas, other volumes in the same container, snapshots and purgeable space, and the difference is not reclaimable."
+    }
+
+    private func aboutNumbers(_ snapshot: DiskUsageSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let capacity = snapshot.capacityBytes {
+                Text(volumeSummary(capacity: capacity, available: snapshot.availableBytes))
+            }
+            Text(
+                "On Disk counts allocated blocks. Hard links and full APFS clones are counted once; clones edited after copying, snapshots and purgeable space are not accounted for, so a total here can differ from the space deleting it frees."
+            )
+            Text(
+                "Small files are grouped and small folders summarised (1 MB for a folder scan; 8 MB and 32 MB for a whole disk or home folder) so large scans stay within bounded memory."
+            )
+        }
+        .font(.caption).fixedSize(horizontal: false, vertical: true)
+        .frame(width: 420, alignment: .leading).padding(14)
     }
 
     private func issuesList(_ snapshot: DiskUsageSnapshot) -> some View {

@@ -126,6 +126,51 @@ final class StorageBaselineTests: XCTestCase {
         XCTAssertEqual(summary(patched), summary(fresh))
     }
 
+    func testUnreadableChangedFolderKeepsItsSavedSize() async throws {
+        let root = try fixture()
+        let locked = root.appendingPathComponent("b")
+        defer {
+            chmod(locked.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try populate(root)
+        let baseline = try await scan(root)
+        // Like ~/Library/Messages without Full Disk Access: reported as changed, but
+        // opening it is refused. The update must not record it as empty.
+        XCTAssertEqual(chmod(locked.path, 0o000), 0)
+        let changes = StorageChangeSet(
+            dirty: [locked.path], fullScan: [locked.appendingPathComponent("inner").path])
+        let patched = try await scan(root, update: DiskScanUpdate(baseline: baseline, changes: changes))
+        let savedB = try XCTUnwrap(baseline.nodes.first { $0.path == locked.path })
+        let b = try XCTUnwrap(patched.nodes.first { $0.path == locked.path })
+        XCTAssertEqual(b.allocatedBytes, savedB.allocatedBytes)
+        XCTAssertEqual(b.logicalBytes, savedB.logicalBytes)
+        XCTAssertNotNil(patched.nodes.first { $0.path == locked.path + "/inner/four.bin" })
+        XCTAssertEqual(patched.nodes[0].logicalBytes, baseline.nodes[0].logicalBytes)
+        XCTAssertTrue(patched.issues.contains { $0.contains("could not be re-read") }, "\(patched.issues)")
+        // chmod gives EACCES, which Full Disk Access would not fix, so no such hint.
+        XCTAssertFalse(patched.issues.contains { $0.contains("Full Disk Access") }, "\(patched.issues)")
+
+        // A full scan has nothing saved to fall back on and says so.
+        let fresh = try await scan(root)
+        let freshB = try XCTUnwrap(fresh.nodes.first { $0.path == locked.path })
+        XCTAssertEqual(freshB.logicalBytes, 0)
+        XCTAssertTrue(fresh.issues.contains { $0.contains(locked.path) })
+    }
+
+    func testDeletedChangedFolderIsDropped() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try populate(root)
+        let baseline = try await scan(root)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("b/inner"))
+        let changes = StorageChangeSet(dirty: [root.appendingPathComponent("b/inner").path])
+        let patched = try await scan(root, update: DiskScanUpdate(baseline: baseline, changes: changes))
+        let inner = patched.nodes.first { $0.path == root.appendingPathComponent("b/inner").path }
+        XCTAssertEqual(inner?.logicalBytes ?? 0, 0)
+        XCTAssertNil(patched.nodes.first { $0.path.hasSuffix("/b/inner/four.bin") })
+    }
+
     func testChangeIndexFindsChangesBelowAFolder() {
         let index = StorageChangeIndex(
             StorageChangeSet(dirty: ["/Users/x/a/b", "/Users/x/ab"], fullScan: ["/Users/y"]))
@@ -271,6 +316,31 @@ final class StorageBaselineMeasure: XCTestCase {
             try await Task.sleep(nanoseconds: 2_000_000_000)
             let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             print("MEASURE pass \(pass) saved=\(saved) bytes=\(size)")
+        }
+    }
+}
+
+/// Opt-in: what macOS reports as changed under a root since an event id.
+/// STORAGE_CHANGES_ROOT=/Users/me STORAGE_CHANGES_SINCE=<event id> swift test --filter StorageChangesMeasure
+final class StorageChangesMeasure: XCTestCase {
+    func testReportChanges() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let root = env["STORAGE_CHANGES_ROOT"], let since = env["STORAGE_CHANGES_SINCE"].flatMap(UInt64.init)
+        else { throw XCTSkip("Set STORAGE_CHANGES_ROOT and STORAGE_CHANGES_SINCE") }
+        let started = Date()
+        let changes = try XCTUnwrap(
+            StorageChanges.since(
+                since, journalID: StorageChanges.journalID(for: root), rootPath: root, timeout: 60,
+                limit: 5_000_000))
+        print("CHANGES seconds=\(Date().timeIntervalSince(started)) dirty=\(changes.dirty.count) fullScan=\(changes.fullScan.count)")
+        for path in changes.fullScan.prefix(40) { print("CHANGES fullScan \(path)") }
+        var groups: [String: Int] = [:]
+        for path in changes.dirty {
+            let parts = path.dropFirst(root.count).split(separator: "/").prefix(3)
+            groups[parts.joined(separator: "/"), default: 0] += 1
+        }
+        for (key, count) in groups.sorted(by: { $0.value > $1.value }).prefix(30) {
+            print("CHANGES dirty \(count) \(key)")
         }
     }
 }
