@@ -377,7 +377,7 @@ private final class DiskTreeWalker {
             throw DiskUsageScanError.placeholderRoot(path: rootPath)
         }
         rootDevice = info.st_dev
-        rootFD = open(rawRoot, Self.openFlags)
+        rootFD = DirectoryLister.withoutMaterializing { open(rawRoot, Self.openFlags) }
         guard rootFD >= 0 else {
             throw DiskUsageScanError.unreadableRoot(path: rootPath, code: errno)
         }
@@ -477,8 +477,10 @@ private final class DiskTreeWalker {
         switch listing.outcome {
         case .openFailed(let code):
             if item.id == 0 { throw DiskUsageScanError.unreadableRoot(path: parentPath, code: code) }
-            let reason = (code == ELOOP || code == ENOTDIR || code == ENOENT)
-                ? "changed during the scan" : describe(code)
+            let reason =
+                (code == ELOOP || code == ENOTDIR || code == ENOENT)
+                ? "changed during the scan"
+                : code == EDEADLK ? "a cloud folder not stored on this Mac" : describe(code)
             skip("Cannot read \(parentPath): \(reason)")
             return []
         case .replaced:
@@ -883,8 +885,30 @@ private enum DirectoryLister {
         return list
     }
 
+    /// Runs `body` with cloud-file downloading turned off for this thread, so opening a
+    /// File Provider placeholder (iCloud, Google Drive…) fails at once instead of
+    /// blocking until the provider downloads it. fsearch does the same on its workers.
+    static func withoutMaterializing<T>(_ body: () -> T) -> T {
+        let prior = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer {
+            if prior >= 0 {
+                setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, prior)
+            }
+        }
+        return body()
+    }
+
     /// Thread-safe: touches only its own descriptor and buffers.
     static func list(rootFD: Int32, _ item: PendingDirectory) -> DirectoryListing {
+        withoutMaterializing { listMaterializingNothing(rootFD: rootFD, item) }
+    }
+
+    private static func listMaterializingNothing(rootFD: Int32, _ item: PendingDirectory)
+        -> DirectoryListing
+    {
         // One open per folder: the relative path with every symlink refused.
         var path: [CChar] = []
         if item.relative.isEmpty {

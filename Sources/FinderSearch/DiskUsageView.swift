@@ -314,6 +314,8 @@ struct StorageFileActions {
                 } else {
                     status("The change history can't be trusted for this scan; reading everything…")
                 }
+            } else {
+                status("No saved scan yet: reading everything once. Later opens re-read only what changed.")
             }
         }
         let started = Date()
