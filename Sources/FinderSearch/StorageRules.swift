@@ -104,6 +104,10 @@ struct StorageRuleInput {
     let parentMarkers: StorageMarkers
     /// Some ancestor holds a `.git` entry.
     let insideProject: Bool
+    /// Some ancestor is generated output (node_modules, Cargo target, DerivedData,
+    /// SwiftPM .build, or a folder marked with CACHEDIR.TAG). Names like "logs" or
+    /// "backups" inside those are build artefacts, not history.
+    var insideGenerated: Bool = false
     let home: String
 }
 
@@ -112,7 +116,7 @@ struct StorageRuleInput {
 /// name, location or age alone is not treated as proof that it is disposable.
 enum StorageRules {
     /// Bump whenever a rule changes: saved scans built with other rules are rescanned.
-    static let version = 2
+    static let version = 3
 
     // Keep and hold.
     static let conversationHistory = StorageRule(
@@ -271,8 +275,31 @@ enum StorageRules {
         ".next", ".turbo", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ]
 
+    /// True when a folder is generated output whose contents are rebuilt with it, so
+    /// rules that protect by name do not apply beneath it. Decided from the folder's own
+    /// entries and its parent's, before anything beneath it is scanned.
+    static func isGeneratedRoot(
+        path: String, name: String, markers: StorageMarkers, parentMarkers: StorageMarkers,
+        home: String
+    ) -> Bool {
+        if markers.contains(.cacheTag) { return true }
+        if name == "node_modules" && parentMarkers.contains(.packageJSON) { return true }
+        if name == ".build" && parentMarkers.contains(.swiftPackage) { return true }
+        if name == "__pycache__" { return true }
+        return path == home + "/Library/Developer/Xcode/DerivedData"
+    }
+
     /// The most specific rule for one folder, or nil when none applies.
     static func match(_ input: StorageRuleInput) -> StorageRule? {
+        if input.insideGenerated {
+            // Only rules that describe generated output apply here.
+            guard let rule = matchAnywhere(input), rule.verdict == .removable else { return nil }
+            return rule
+        }
+        return matchAnywhere(input)
+    }
+
+    private static func matchAnywhere(_ input: StorageRuleInput) -> StorageRule? {
         let home = input.home
         let path = input.path
         let name = input.name

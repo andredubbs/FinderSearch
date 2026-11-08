@@ -276,6 +276,8 @@ private struct PendingDirectory {
     let inode: UInt64
     /// Some ancestor (not this folder) holds a `.git` entry.
     let insideProject: Bool
+    /// Some ancestor (not this folder) is generated output; see `StorageRules.isGeneratedRoot`.
+    var insideGenerated: Bool = false
     /// The same folder in the saved scan being patched, when there is one.
     var baselineID: Int? = nil
 }
@@ -283,7 +285,7 @@ private struct PendingDirectory {
 private enum WalkStep {
     case visit(PendingDirectory)
     /// Every descendant of `id` has been visited; its descendants are `nodes[start...]`.
-    case finish(id: Int, start: Int, insideProject: Bool)
+    case finish(id: Int, start: Int, insideProject: Bool, insideGenerated: Bool)
 }
 
 /// Iterative depth-first walker: deep trees cost heap, not stack, and only one directory
@@ -437,11 +439,14 @@ private final class DiskTreeWalker {
                     children = try enumerate(item)
                 }
                 prefetcher?.submit(children.reversed().filter { needsListing($0) })
-                stack.append(.finish(id: item.id, start: start, insideProject: item.insideProject))
+                stack.append(
+                    .finish(
+                        id: item.id, start: start, insideProject: item.insideProject,
+                        insideGenerated: item.insideGenerated))
                 stack.append(contentsOf: children.reversed().map { .visit($0) })
                 reportProgress(force: false, path: nodes[item.id].path)
-            case .finish(let id, let start, let insideProject):
-                finish(id: id, start: start, insideProject: insideProject)
+            case .finish(let id, let start, let insideProject, let insideGenerated):
+                finish(id: id, start: start, insideProject: insideProject, insideGenerated: insideGenerated)
             }
         }
         if reachedNodeLimit {
@@ -555,6 +560,7 @@ private final class DiskTreeWalker {
         } else {
             childInsideProject = false
         }
+        let childInsideGenerated = options.classify && generatedBelow(item, markers: markers)
         for index in order {
             try checkCancellation()
             let record = records[index]
@@ -626,7 +632,8 @@ private final class DiskTreeWalker {
                 subdirectories.append(
                     PendingDirectory(
                         id: id, relative: relative, device: record.device, inode: record.inode,
-                        insideProject: childInsideProject, baselineID: previous))
+                        insideProject: childInsideProject, insideGenerated: childInsideGenerated,
+                        baselineID: previous))
             }
             if entries & 255 == 0 { reportProgress(force: false, path: parentPath) }
         }
@@ -648,7 +655,7 @@ private final class DiskTreeWalker {
     /// Post-order step for one folder: roll its children's totals into it, match the
     /// storage rules now that everything beneath it is known, and drop its descendant
     /// nodes if the whole folder is small.
-    private func finish(id: Int, start: Int, insideProject: Bool) {
+    private func finish(id: Int, start: Int, insideProject: Bool, insideGenerated: Bool) {
         var node = nodes[id]
         var subtree: StorageMarkers = []
         var count: UInt32 = 0
@@ -673,7 +680,7 @@ private final class DiskTreeWalker {
                     path: StorageRules.logicalPath(node.path), name: node.name,
                     markers: node.markers, subtreeMarkers: subtree,
                     parentMarkers: parentMarkers, insideProject: insideProject,
-                    home: options.home))
+                    insideGenerated: insideGenerated, home: options.home))
             node.ruleID = rule?.id ?? 0
         }
         if id != 0, options.collapseFoldersBelow > 0, !node.children.isEmpty,
@@ -783,6 +790,7 @@ private final class DiskTreeWalker {
         nodes[item.id].allocatedBytes = ownAllocated
         nodes[item.id].markers = folder.markers
         let childInsideProject = item.insideProject || folder.markers.contains(.git)
+        let childInsideGenerated = options.classify && generatedBelow(item, markers: folder.markers)
         var childIDs: [Int] = []
         var subdirectories: [PendingDirectory] = []
         for child in folder.children.sorted() {
@@ -807,11 +815,22 @@ private final class DiskTreeWalker {
                 subdirectories.append(
                     PendingDirectory(
                         id: id, relative: relative, device: rootDevice, inode: copy.inode,
-                        insideProject: childInsideProject, baselineID: child))
+                        insideProject: childInsideProject, insideGenerated: childInsideGenerated,
+                        baselineID: child))
             }
         }
         nodes[item.id].children = childIDs
         return subdirectories
+    }
+
+    /// Whether this folder's children sit inside generated output.
+    private func generatedBelow(_ item: PendingDirectory, markers: StorageMarkers) -> Bool {
+        if item.insideGenerated { return true }
+        let node = nodes[item.id]
+        let parentMarkers = node.parentID.map { nodes[$0].markers } ?? []
+        return StorageRules.isGeneratedRoot(
+            path: StorageRules.logicalPath(node.path), name: node.name, markers: markers,
+            parentMarkers: parentMarkers, home: options.home)
     }
 
     /// True when a folder above `path` holds a `.git` entry.

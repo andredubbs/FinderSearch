@@ -132,6 +132,8 @@ final class StorageScanTests: XCTestCase {
         try write(home.appendingPathComponent("repo/data/cache/page.html"), bytes: 10)
         try write(home.appendingPathComponent("repo/tool/logs/run.log"), bytes: 10)
         try write(home.appendingPathComponent("Backups/old/proj/__pycache__/m.pyc"), bytes: 10)
+        try write(home.appendingPathComponent("app/node_modules/pino/logs/x.js"), bytes: 10)
+        try write(home.appendingPathComponent("Library/Developer/Xcode/DerivedData/App-x/Logs/Build/b.xcactivitylog"), bytes: 10)
 
         var options = DiskScanOptions.exact
         options.classify = true
@@ -153,6 +155,13 @@ final class StorageScanTests: XCTestCase {
         XCTAssertEqual(try rule("repo/tool/logs"), StorageRules.logs.id)
         XCTAssertEqual(try rule("Backups"), StorageRules.backup.id)
         XCTAssertEqual(try rule("Backups/old/proj/__pycache__"), StorageRules.pythonBytecode.id)
+        XCTAssertEqual(try rule("app/node_modules/pino/logs"), 0, "A package's logs folder is not history")
+        XCTAssertEqual(
+            try rule("Library/Developer/Xcode/DerivedData/App-x/Logs"), 0,
+            "Xcode build logs inside DerivedData are rebuilt with it")
+        XCTAssertEqual(try rule("Library/Developer/Xcode/DerivedData"), StorageRules.derivedData.id)
+        let derived = try node(snapshot, home.appendingPathComponent("Library/Developer/Xcode/DerivedData").path)
+        XCTAssertFalse(derived.subtreeMarkers.contains(.containsProtected))
     }
 }
 

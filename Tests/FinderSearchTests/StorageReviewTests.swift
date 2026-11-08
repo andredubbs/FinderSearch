@@ -224,3 +224,46 @@ final class StorageReviewTests: XCTestCase {
         XCTAssertThrowsError(try LevoImport.load(from: file.appendingPathExtension("missing")))
     }
 }
+
+/// Opt-in: the review over the app's saved scan of a real folder and Levo's real database.
+/// `STORAGE_REVIEW_ROOT=/path swift test --filter StorageReviewMeasure`.
+final class StorageReviewMeasure: XCTestCase {
+    func testSummariseRealReview() throws {
+        guard let path = ProcessInfo.processInfo.environment["STORAGE_REVIEW_ROOT"] else {
+            throw XCTSkip("Set STORAGE_REVIEW_ROOT")
+        }
+        var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+        XCTAssertNotNil(realpath(path, &resolved))
+        let baseline = try XCTUnwrap(StorageBaselineStore.shared.load(rootPath: String(cString: resolved)))
+        let levo = try LevoImport.load()
+        let review = StorageReview(snapshot: baseline.snapshot, decisions: [:], levo: levo)
+        let nodes = baseline.snapshot.nodes
+        let candidates = review.candidates()
+        let total = candidates.reduce(UInt64(0)) { $0 + nodes[$1].allocatedBytes }
+        print("MEASURE removable: \(candidates.count) items, \(total / 1_000_000) MB")
+        var byRule: [String: (Int, UInt64)] = [:]
+        for id in candidates {
+            let title = review.label(for: id)?.title ?? "?"
+            byRule[title, default: (0, 0)].0 += 1
+            byRule[title, default: (0, 0)].1 += nodes[id].allocatedBytes
+        }
+        for (title, value) in byRule.sorted(by: { $0.value.1 > $1.value.1 }) {
+            print("MEASURE removable by rule: \(title): \(value.0) items, \(value.1 / 1_000_000) MB")
+        }
+        for id in candidates.prefix(12) {
+            print("MEASURE top removable: \(nodes[id].allocatedBytes / 1_000_000) MB \(nodes[id].path)")
+        }
+        let wantsRemoval = levo.values.filter(\.wantsRemoval).count
+        let result = review.levoDisagreements()
+        let held = result.rows.reduce(UInt64(0)) { $0 + nodes[$1.id].allocatedBytes }
+        print("MEASURE levo: \(levo.count) findings, \(wantsRemoval) removals, \(result.rows.count) the review keeps or holds (\(held / 1_000_000) MB), \(result.outsideScan) not found in this scan")
+        var byLabel: [String: Int] = [:]
+        for row in result.rows { byLabel[row.label.title, default: 0] += 1 }
+        for (title, count) in byLabel.sorted(by: { $0.value > $1.value }).prefix(12) {
+            print("MEASURE levo disagreement: \(count) × \(title)")
+        }
+        for row in result.rows.prefix(8) {
+            print("MEASURE levo example: \(nodes[row.id].path) — Levo \(row.finding.recommendation) (\(row.finding.group)); review \(row.label.verdict.title): \(row.label.title)")
+        }
+    }
+}
