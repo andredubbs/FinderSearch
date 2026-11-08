@@ -7,6 +7,11 @@
   reason and how it comes back; your own decisions override the rules and protect what is
   inside; Levo's findings are compared and disagreements listed; a cleanup basket moves
   checked items to the Trash with Undo.
+- Save each scan and, on the next open, re-read only folders macOS reports as changed
+  since then (a home folder: about 11 minutes the first time, about 5 seconds after).
+  A Changed list shows what grew or shrank. No background watcher runs.
+- Never wait on cloud placeholders, and skip (and name) any folder that does not
+  respond within 30 seconds.
 - Scan with bulk attribute reads on several threads, count full APFS clones once, and keep
   whole-disk scans within bounded memory by grouping small files and summarising small folders.
 

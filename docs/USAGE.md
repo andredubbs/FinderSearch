@@ -196,6 +196,16 @@ top-level item that can go, largest first) and **Levo disagrees** (items Levo wo
 remove that the review keeps or holds, read from Levo's own database without
 changing it).
 
+**Saved scans.** The first scan of a folder reads everything (your whole home
+folder, about 25 million entries, took about 11 minutes) and is saved under
+`~/Library/Application Support/FinderSearch/Storage Baselines`. Opening the same
+folder later asks macOS which folders changed since then, from the change history
+it keeps on disk, re-reads only those and copies the rest (242 changed folders in
+about 5 seconds). **Changed** lists folders whose size changed since the saved scan.
+Nothing runs in the background between opens. A full read happens again when
+macOS's change history was reset or overflowed, when the review's rules change, or
+when you choose **Full Rescan**.
+
 **Add to Cleanup** puts an item in the basket; **Cleanup** in the toolbar shows the
 basket with its total. **Move to Trash…** checks each item again (same file, still
 allowed) and moves it to the Trash through the browser, so **Undo** puts it back.
