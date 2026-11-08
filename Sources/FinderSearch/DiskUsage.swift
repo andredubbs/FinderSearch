@@ -95,6 +95,15 @@ struct DiskUsageNode: Identifiable, Sendable {
 
     /// The rule the scan matched for this folder, if any.
     var rule: StorageRule? { StorageRules.rule(ruleID) }
+
+    /// Used when a saved scan is loaded; child order must already be largest first.
+    mutating func setChildren(_ ids: [Int]) { children = ids }
+}
+
+/// A saved scan to patch, and the folders that changed since it.
+struct DiskScanUpdate: Sendable {
+    let baseline: DiskUsageSnapshot
+    let changes: StorageChangeSet
 }
 
 /// How much detail a scan keeps. Totals are exact either way; only how many
@@ -220,14 +229,19 @@ enum DiskUsageScanner {
 
     /// `willEnumerate` runs with a queued directory's path just before it is opened; it is a
     /// seam for tests that mutate the tree mid-scan.
+    /// With `update`, folders untouched since the saved scan are copied from it and
+    /// only changed folders are listed again; totals and rules are recomputed above
+    /// them. This mirrors Levo's index maintenance (REA: DiskIndex.handle re-walks
+    /// affected paths, DiskIndex.recomputeUp re-sums ancestors from own measurements).
     static func scan(
         root: URL, control: DiskScanControl, options: DiskScanOptions = .exact,
+        update: DiskScanUpdate? = nil,
         progress: @escaping @Sendable (DiskScanProgress) -> Void,
         willEnumerate: (@Sendable (String) -> Void)? = nil
     ) async throws -> DiskUsageSnapshot {
         try await BackgroundWork.run {
             try DiskTreeWalker(
-                control: control, options: options, progress: progress,
+                control: control, options: options, update: update, progress: progress,
                 willEnumerate: willEnumerate
             )
             .run(root: root)
@@ -262,6 +276,8 @@ private struct PendingDirectory {
     let inode: UInt64
     /// Some ancestor (not this folder) holds a `.git` entry.
     let insideProject: Bool
+    /// The same folder in the saved scan being patched, when there is one.
+    var baselineID: Int? = nil
 }
 
 private enum WalkStep {
@@ -279,6 +295,8 @@ private final class DiskTreeWalker {
 
     private let control: DiskScanControl
     private let options: DiskScanOptions
+    private let baseline: [DiskUsageNode]?
+    private let changes: StorageChangeIndex?
     private let progress: @Sendable (DiskScanProgress) -> Void
     private let willEnumerate: (@Sendable (String) -> Void)?
 
@@ -303,12 +321,14 @@ private final class DiskTreeWalker {
     private var lastProgress: UInt64 = 0
 
     init(
-        control: DiskScanControl, options: DiskScanOptions,
+        control: DiskScanControl, options: DiskScanOptions, update: DiskScanUpdate?,
         progress: @escaping @Sendable (DiskScanProgress) -> Void,
         willEnumerate: (@Sendable (String) -> Void)?
     ) {
         self.control = control
         self.options = options
+        self.baseline = update?.baseline.nodes
+        self.changes = update.map { StorageChangeIndex($0.changes) }
         self.progress = progress
         self.willEnumerate = willEnumerate
     }
@@ -386,11 +406,12 @@ private final class DiskTreeWalker {
 
         reportProgress(force: true, path: rootPath)
         let rootInsideProject = options.classify && Self.ancestorHasGit(rootPath)
+        let rootBaseline = baseline.flatMap { $0.first?.inode == info.st_ino ? 0 : nil }
         var stack: [WalkStep] = [
             .visit(
                 PendingDirectory(
                     id: 0, relative: [], device: info.st_dev, inode: info.st_ino,
-                    insideProject: rootInsideProject))
+                    insideProject: rootInsideProject, baselineID: rootBaseline))
         ]
         if willEnumerate == nil {
             let fd = rootFD
@@ -404,8 +425,18 @@ private final class DiskTreeWalker {
             switch step {
             case .visit(let item):
                 let start = nodes.count
-                let children = try enumerate(item)
-                prefetcher?.submit(children.reversed())
+                let children: [PendingDirectory]
+                switch plan(item) {
+                case .copy(let source):
+                    copySubtree(source, into: item.id)
+                    reportProgress(force: false, path: nodes[item.id].path)
+                    continue
+                case .fromBaseline(let source):
+                    children = try childrenFromBaseline(source, item)
+                case .list:
+                    children = try enumerate(item)
+                }
+                prefetcher?.submit(children.reversed().filter { needsListing($0) })
                 stack.append(.finish(id: item.id, start: start, insideProject: item.insideProject))
                 stack.append(contentsOf: children.reversed().map { .visit($0) })
                 reportProgress(force: false, path: nodes[item.id].path)
@@ -491,6 +522,14 @@ private final class DiskTreeWalker {
         var foldedCount: UInt32 = 0
         var foldedLogical: UInt64 = 0
         var foldedAllocated: UInt64 = 0
+        let baselineChildren: [String: DiskUsageNode] = {
+            guard let source = item.baselineID, let baseline else { return [:] }
+            var byName: [String: DiskUsageNode] = [:]
+            for child in baseline[source].children where baseline[child].isDirectory {
+                byName[baseline[child].name] = baseline[child]
+            }
+            return byName
+        }()
         let childInsideProject: Bool
         if options.classify {
             for record in records {
@@ -572,10 +611,11 @@ private final class DiskTreeWalker {
                 var relative = item.relative
                 relative.append(contentsOf: nameBytes.lazy.map { CChar(bitPattern: $0) })
                 relative.append(0)
+                let previous = baselineChildren[name].flatMap { $0.inode == record.inode ? $0.id : nil }
                 subdirectories.append(
                     PendingDirectory(
                         id: id, relative: relative, device: record.device, inode: record.inode,
-                        insideProject: childInsideProject))
+                        insideProject: childInsideProject, baselineID: previous))
             }
             if entries & 255 == 0 { reportProgress(force: false, path: parentPath) }
         }
@@ -634,6 +674,133 @@ private final class DiskTreeWalker {
             node.kind = .collapsed
         }
         nodes[id] = node
+    }
+
+    // MARK: Patching a saved scan
+
+    private enum Plan {
+        /// Nothing changed at or below: take the saved subtree as it is.
+        case copy(Int)
+        /// Something below changed but this folder's own entries did not.
+        case fromBaseline(Int)
+        /// List the folder from disk.
+        case list
+    }
+
+    private func plan(_ item: PendingDirectory) -> Plan {
+        guard let source = item.baselineID, let baseline, let changes else { return .list }
+        let path = nodes[item.id].path
+        if changes.changes.needsFullScan(path) { return .list }
+        guard changes.affects(path) else { return .copy(source) }
+        if changes.changes.isDirty(path) || baseline[source].kind == .collapsed { return .list }
+        return .fromBaseline(source)
+    }
+
+    private func needsListing(_ item: PendingDirectory) -> Bool {
+        if case .list = plan(item) { return true }
+        return false
+    }
+
+    /// Last id in the saved subtree of `id`. A subtree's ids are contiguous, but the
+    /// child with the highest id may be a file while an earlier folder's descendants
+    /// come later, so the whole subtree is searched.
+    private func lastDescendant(_ id: Int, in saved: [DiskUsageNode]) -> Int {
+        var last = id
+        var pending = [id]
+        while let current = pending.popLast() {
+            for child in saved[current].children {
+                last = max(last, child)
+                if !saved[child].children.isEmpty { pending.append(child) }
+            }
+        }
+        return last
+    }
+
+    /// Copies a saved folder's totals, rule and whole subtree under the new node `target`.
+    private func copySubtree(_ source: Int, into target: Int) {
+        guard let saved = baseline else { return }
+        let folder = saved[source]
+        var node = nodes[target]
+        node.logicalBytes = folder.logicalBytes
+        node.allocatedBytes = folder.allocatedBytes
+        node.kind = folder.kind
+        node.descendantCount = folder.descendantCount
+        node.markers = folder.markers
+        node.subtreeMarkers = folder.subtreeMarkers
+        node.ruleID = folder.ruleID
+        if let first = folder.children.min() {
+            let last = lastDescendant(source, in: saved)
+            let offset = nodes.count - first
+            nodes.reserveCapacity(nodes.count + last - first + 1)
+            for index in first...last {
+                let copy = saved[index]
+                let parent = copy.parentID == source ? target : copy.parentID! + offset
+                nodes.append(
+                    DiskUsageNode(
+                        id: index + offset, parentID: parent, path: copy.path, name: copy.name,
+                        isDirectory: copy.isDirectory, logicalBytes: copy.logicalBytes,
+                        allocatedBytes: copy.allocatedBytes,
+                        children: copy.children.map { $0 + offset }, kind: copy.kind,
+                        sharing: copy.sharing, descendantCount: copy.descendantCount,
+                        markers: copy.markers, subtreeMarkers: copy.subtreeMarkers,
+                        ruleID: copy.ruleID, inode: copy.inode))
+            }
+            node.children = folder.children.map { $0 + offset }
+        } else {
+            node.children = []
+        }
+        nodes[target] = node
+        entries += Int(folder.descendantCount)
+    }
+
+    /// The folder's own entries did not change: rebuild its children from the saved scan
+    /// and visit its subfolders, where the changes are. Its own bytes are its saved total
+    /// minus its children's, so the roll-up does not count them twice (as Levo keeps
+    /// own_bytes apart from aggregate bytes).
+    private func childrenFromBaseline(_ source: Int, _ item: PendingDirectory) throws
+        -> [PendingDirectory]
+    {
+        guard let saved = baseline else { return [] }
+        let folder = saved[source]
+        var ownLogical = folder.logicalBytes
+        var ownAllocated = folder.allocatedBytes
+        for child in folder.children {
+            ownLogical -= min(ownLogical, saved[child].logicalBytes)
+            ownAllocated -= min(ownAllocated, saved[child].allocatedBytes)
+        }
+        nodes[item.id].logicalBytes = ownLogical
+        nodes[item.id].allocatedBytes = ownAllocated
+        nodes[item.id].markers = folder.markers
+        let childInsideProject = item.insideProject || folder.markers.contains(.git)
+        var childIDs: [Int] = []
+        var subdirectories: [PendingDirectory] = []
+        for child in folder.children.sorted() {
+            try checkCancellation()
+            let copy = saved[child]
+            let id = nodes.count
+            let directory = copy.isDirectory && copy.kind != .smallFiles
+            nodes.append(
+                DiskUsageNode(
+                    id: id, parentID: item.id, path: copy.path, name: copy.name,
+                    isDirectory: copy.isDirectory,
+                    logicalBytes: directory ? 0 : copy.logicalBytes,
+                    allocatedBytes: directory ? 0 : copy.allocatedBytes, children: [],
+                    kind: directory ? .entry : copy.kind, sharing: copy.sharing,
+                    descendantCount: directory ? 0 : copy.descendantCount, inode: copy.inode))
+            childIDs.append(id)
+            entries += copy.kind == .smallFiles ? Int(copy.descendantCount) : 1
+            if directory {
+                var relative = item.relative
+                relative.append(contentsOf: copy.name.utf8.map { CChar(bitPattern: $0) })
+                relative.append(0)
+                subdirectories.append(
+                    PendingDirectory(
+                        id: id, relative: relative, device: rootDevice, inode: copy.inode,
+                        insideProject: childInsideProject, baselineID: child))
+            }
+        }
+        nodes[item.id].children = childIDs
+        return subdirectories
     }
 
     /// True when a folder above `path` holds a `.git` entry.

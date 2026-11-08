@@ -111,6 +111,9 @@ struct StorageRuleInput {
 /// recognises is left unlabelled and is never offered for removal. A folder's
 /// name, location or age alone is not treated as proof that it is disposable.
 enum StorageRules {
+    /// Bump whenever a rule changes: saved scans built with other rules are rescanned.
+    static let version = 2
+
     // Keep and hold.
     static let conversationHistory = StorageRule(
         id: 1, verdict: .keep, protection: .strict, rebuildsFromNeighbours: false,

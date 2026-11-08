@@ -131,7 +131,15 @@ struct StorageFileActions {
         @Sendable (URL, DiskScanControl, @escaping @Sendable (DiskScanProgress) -> Void)
         async throws -> DiskUsageSnapshot
     enum Phase: Equatable { case idle, scanning, finished, cancelled, failed(String) }
-    enum ListMode: String, CaseIterable { case contents, removable, levo }
+    enum ListMode: String, CaseIterable { case contents, removable, levo, changed }
+
+    /// One folder that changed since the saved scan, for the Changed list.
+    struct Change: Sendable, Equatable {
+        let id: Int
+        let previousBytes: UInt64?
+        let currentBytes: UInt64
+        var delta: Int64 { Int64(clamping: currentBytes) - Int64(clamping: previousBytes ?? 0) }
+    }
 
     @Published private(set) var root: URL
     @Published private(set) var phase: Phase = .idle
@@ -162,6 +170,14 @@ struct StorageFileActions {
     @Published private(set) var actionMessage: String?
     @Published private(set) var trashing = false
     let decisions: StorageDecisionStore
+    /// Saved scans. Nil (as in tests) means every scan is full and nothing is saved.
+    private let baselines: StorageBaselineStore?
+    /// What the last scan was: a full scan, or a patch of a saved one.
+    @Published private(set) var scanNote: String?
+    /// Shown under the spinner while a saved scan is loaded and checked.
+    @Published private(set) var scanStatus: String?
+    @Published private(set) var changes: [Change] = []
+    @Published private(set) var baselineDate: Date?
     private var levo: [String: LevoFinding] = [:]
     private var reviewGeneration = 0
     private var decisionWatch: AnyCancellable?
@@ -181,12 +197,14 @@ struct StorageFileActions {
         volumeLoader: @escaping @Sendable () async throws -> [MountedVolume] = {
             try await MountedVolume.load()
         },
-        decisions: StorageDecisionStore? = nil
+        decisions: StorageDecisionStore? = nil,
+        baselines: StorageBaselineStore? = nil
     ) {
         self.root = root.standardizedFileURL
         self.scanner = scanner
         self.volumeLoader = volumeLoader
         self.decisions = decisions ?? StorageDecisionStore()
+        self.baselines = baselines
         decisionWatch = self.decisions.$decisions.dropFirst().sink { [weak self] _ in
             Task { @MainActor in self?.rebuildReview() }
         }
@@ -196,7 +214,8 @@ struct StorageFileActions {
 
     /// Starts the first scan of the opening root. Later calls are ignored.
     func start() { if phase == .idle { scan(root) } }
-    func rescan() { scan(root) }
+    /// Reads everything again, ignoring the saved scan.
+    func rescan() { scan(root, full: true) }
 
     /// Stops a running scan; also used when the sheet goes away.
     func cancel() {
@@ -219,7 +238,7 @@ struct StorageFileActions {
         scanTask?.cancel(); scanTask = nil
     }
 
-    func scan(_ chosen: URL) {
+    func scan(_ chosen: URL, full: Bool = false) {
         invalidate()
         let url = chosen.standardizedFileURL
         root = url
@@ -228,22 +247,132 @@ struct StorageFileActions {
         review = nil; candidates = []; disagreements = []; basket = []; trashed = []
         actionMessage = nil; listMode = .contents
         progress = nil; browseError = nil
+        scanNote = nil; scanStatus = nil; changes = []; baselineDate = nil
         phase = .scanning
         let token = generation
         let control = DiskScanControl()
         self.control = control
         let scanner = scanner
+        let baselines = baselines
         scanTask = Task { [weak self] in
             do {
-                let snapshot = try await scanner(url, control) { progress in
+                let report: (@Sendable (DiskScanProgress) -> Void) = { progress in
                     Task { @MainActor in self?.receive(progress, token: token) }
                 }
+                guard let baselines else {
+                    let snapshot = try await scanner(url, control, report)
+                    try Task.checkCancellation()
+                    self?.finish(snapshot, token: token)
+                    return
+                }
+                let result = try await Self.scanUsingBaseline(
+                    url, full: full, store: baselines, control: control, progress: report,
+                    status: { text in Task { @MainActor in self?.receiveStatus(text, token: token) } })
                 try Task.checkCancellation()
-                self?.finish(snapshot, token: token)
+                self?.finish(result, token: token)
             } catch {
                 self?.fail(error, token: token)
             }
         }
+    }
+
+    struct BaselineScan: Sendable {
+        let snapshot: DiskUsageSnapshot
+        /// The saved scan this one patched, when it was a patch.
+        let previous: StorageBaseline.Header?
+        let changedFolders: Int
+        let seconds: Double
+        let changes: [Change]
+    }
+
+    /// Patches the saved scan of this root with the folders macOS reports as changed
+    /// since it, or scans everything when there is no usable saved scan. Then saves
+    /// the result as the new baseline, with the event position taken before scanning.
+    nonisolated static func scanUsingBaseline(
+        _ url: URL, full: Bool, store: StorageBaselineStore, control: DiskScanControl,
+        progress: @escaping @Sendable (DiskScanProgress) -> Void,
+        status: @escaping @Sendable (String) -> Void
+    ) async throws -> BaselineScan {
+        let options = DiskScanOptions.storage(for: url)
+        let key = StorageBaseline.settingsKey(options)
+        var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let rootPath = realpath(url.path, &resolved) != nil ? String(cString: resolved) : url.path
+        let eventID = StorageChanges.currentEventID()
+        let journal = StorageChanges.journalID(for: rootPath)
+        var update: DiskScanUpdate?
+        var previous: StorageBaseline?
+        if !full {
+            status("Loading the saved scan…")
+            if let saved = store.load(rootPath: rootPath), saved.header.settingsKey == key {
+                status("Checking what changed since \(saved.header.scannedAt.formatted(date: .abbreviated, time: .shortened))…")
+                if let changes = StorageChanges.since(
+                    saved.header.eventID, journalID: saved.header.journalID, rootPath: rootPath)
+                {
+                    update = DiskScanUpdate(baseline: saved.snapshot, changes: changes)
+                    previous = saved
+                    status("Re-reading \(changes.changedFolderCount.formatted()) changed folders…")
+                } else {
+                    status("The change history can't be trusted for this scan; reading everything…")
+                }
+            }
+        }
+        let started = Date()
+        let snapshot = try await DiskUsageScanner.scan(
+            root: url, control: control, options: options, update: update, progress: progress)
+        let seconds = Date().timeIntervalSince(started)
+        var changes: [Change] = []
+        if let previous, let update {
+            changes = Self.diff(previous.snapshot, snapshot, update.changes)
+        }
+        let header = StorageBaseline.Header(
+            rootPath: snapshot.rootPath, eventID: eventID, journalID: journal, scannedAt: Date(),
+            settingsKey: key, scannedEntries: snapshot.scannedEntries,
+            skippedEntries: snapshot.skippedEntries, issues: snapshot.issues,
+            capacityBytes: snapshot.capacityBytes, availableBytes: snapshot.availableBytes)
+        Task.detached(priority: .utility) {
+            try? store.save(StorageBaseline(header: header, snapshot: snapshot))
+        }
+        return BaselineScan(
+            snapshot: snapshot, previous: previous?.header,
+            changedFolders: update?.changes.changedFolderCount ?? 0, seconds: seconds,
+            changes: changes)
+    }
+
+    /// Folders that changed size, from the folders macOS reported: old total, new total.
+    nonisolated static func diff(
+        _ old: DiskUsageSnapshot, _ new: DiskUsageSnapshot, _ changes: StorageChangeSet
+    ) -> [Change] {
+        var seen = Set<Int>()
+        var result: [Change] = []
+        for path in changes.dirty.union(changes.fullScan) {
+            guard let id = new.deepestNode(forPath: path), seen.insert(id).inserted else { continue }
+            let node = new.nodes[id]
+            let before = old.exactNode(forPath: node.path).map { old.nodes[$0].allocatedBytes }
+            if before == node.allocatedBytes { continue }
+            result.append(Change(id: id, previousBytes: before, currentBytes: node.allocatedBytes))
+        }
+        result.sort { abs($0.delta) > abs($1.delta) }
+        return Array(result.prefix(500))
+    }
+
+    private func receiveStatus(_ text: String, token: Int) {
+        guard token == generation, phase == .scanning else { return }
+        scanStatus = text
+    }
+
+    private func finish(_ result: BaselineScan, token: Int) {
+        guard token == generation, phase == .scanning else { return }
+        let elapsed = result.seconds < 10
+            ? String(format: "%.1f s", result.seconds) : "\(Int(result.seconds.rounded())) s"
+        if let previous = result.previous {
+            baselineDate = previous.scannedAt
+            scanNote =
+                "Updated the saved scan of \(previous.scannedAt.formatted(date: .abbreviated, time: .shortened)): \(result.changedFolders.formatted()) changed folders re-read in \(elapsed). Full Rescan reads everything again."
+        } else {
+            scanNote = "Full scan in \(elapsed). Saved, so opening this folder next time re-reads only what changed."
+        }
+        changes = result.changes
+        finish(result.snapshot, token: token)
     }
 
     private func receive(_ progress: DiskScanProgress, token: Int) {
@@ -352,6 +481,18 @@ struct StorageFileActions {
             let total = metric.bytes(in: snapshot.nodes[snapshot.rootID])
             rows = candidates.compactMap { node($0) }
                 .map { row($0, total: total, subtitle: location(of: $0)) }
+        case .changed:
+            let since = baselineDate.map { " since \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
+            rows = changes.compactMap { change in
+                node(change.id).map { node in
+                    let sign = change.delta >= 0 ? "+" : "−"
+                    let amount = formattedBytes(UInt64(change.delta.magnitude))
+                    let was = change.previousBytes.map { "was \(formattedBytes($0))" } ?? "new"
+                    return row(
+                        node, total: max(change.currentBytes, change.previousBytes ?? 0),
+                        subtitle: "\(sign)\(amount)\(since), \(was) · \(location(of: node))")
+                }
+            }
         case .levo:
             let total = metric.bytes(in: snapshot.nodes[snapshot.rootID])
             rows = disagreements.compactMap { item in
@@ -616,7 +757,8 @@ struct DiskUsageView: View {
     init(rootURL: URL, fileActions: StorageFileActions? = nil, onBrowse: @escaping (URL) -> Void) {
         self.onBrowse = onBrowse
         self.fileActions = fileActions
-        _model = StateObject(wrappedValue: DiskUsageModel(root: rootURL))
+        _model = StateObject(
+            wrappedValue: DiskUsageModel(root: rootURL, baselines: StorageBaselineStore.shared))
     }
 
     var body: some View {
@@ -721,7 +863,7 @@ struct DiskUsageView: View {
                 Button {
                     model.rescan()
                 } label: {
-                    Label("Rescan", systemImage: "arrow.clockwise")
+                    Label("Full Rescan", systemImage: "arrow.clockwise")
                 }
                 .help("Scan \(model.root.path) again")
             }
@@ -774,7 +916,7 @@ struct DiskUsageView: View {
     private var scanningView: some View {
         VStack(spacing: 10) {
             ProgressView().controlSize(.large)
-            Text("Scanning \(model.root.path)…").font(.headline)
+            Text(model.scanStatus ?? "Scanning \(model.root.path)…").font(.headline)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: 520)
             Text("\((model.progress?.entries ?? 0).formatted()) items")
                 .monospacedDigit().foregroundStyle(.secondary)
@@ -820,6 +962,7 @@ struct DiskUsageView: View {
                 Text(model.reviewing ? "Removable…" : "Removable (\(model.candidates.count))")
                     .tag(DiskUsageModel.ListMode.removable)
                 Text("Levo disagrees (\(model.disagreements.count))").tag(DiskUsageModel.ListMode.levo)
+                Text("Changed (\(model.changes.count))").tag(DiskUsageModel.ListMode.changed)
             }
             .pickerStyle(.segmented).labelsHidden()
             .padding(.horizontal, 14).padding(.top, 10)
@@ -862,6 +1005,14 @@ struct DiskUsageView: View {
                 model.reviewing ? "Reviewing…" : "Nothing Offered", systemImage: "checkmark.shield",
                 description: Text(
                     "Only folders a rule recognises as rebuildable or replaceable, or that you marked OK to remove, are listed."))
+        case .changed:
+            ContentUnavailableView(
+                model.baselineDate == nil ? "No Saved Scan Yet" : "Nothing Changed Size",
+                systemImage: "clock.arrow.circlepath",
+                description: Text(
+                    model.baselineDate == nil
+                        ? "This was a full scan. Next time, only folders that changed are read again and listed here."
+                        : "No folder reported as changed is a different size now."))
         case .levo:
             ContentUnavailableView(
                 "No Disagreements", systemImage: "checkmark.circle",
@@ -884,6 +1035,13 @@ struct DiskUsageView: View {
                     Text(
                         model.levoStatus
                             ?? "\(model.levoCount) Levo removals checked · \(model.levoOutsideScan) outside this scan"
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                case .changed:
+                    Text("Changed since the saved scan").font(.headline)
+                    Text(
+                        model.baselineDate.map { "Compared with the scan of \($0.formatted(date: .abbreviated, time: .shortened))" }
+                            ?? "No saved scan to compare with yet"
                     )
                     .font(.caption).foregroundStyle(.secondary)
                 case .contents:
@@ -1205,6 +1363,9 @@ struct DiskUsageView: View {
                         }
                     }
                     .font(.caption)
+                }
+                if let note = model.scanNote {
+                    Label(note, systemImage: "clock.arrow.circlepath").font(.caption)
                 }
                 Text(scanSummary(snapshot)).font(.caption).foregroundStyle(.secondary)
                 if let capacity = snapshot.capacityBytes {
