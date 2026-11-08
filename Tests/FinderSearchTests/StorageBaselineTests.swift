@@ -236,3 +236,41 @@ final class StorageBaselineFlowTests: XCTestCase {
         XCTAssertNotNil(patch.snapshot.exactNode(forPath: root.appendingPathComponent("still").path))
     }
 }
+
+/// Opt-in, against the real saved-scan store the app uses:
+/// `STORAGE_FLOW_ROOT=/path swift test --filter StorageBaselineMeasure`.
+final class StorageBaselineMeasure: XCTestCase {
+    func testOpenTwice() async throws {
+        guard let path = ProcessInfo.processInfo.environment["STORAGE_FLOW_ROOT"] else {
+            throw XCTSkip("Set STORAGE_FLOW_ROOT to measure open, save and reopen")
+        }
+        let url = URL(fileURLWithPath: path)
+        let store = StorageBaselineStore.shared
+        for pass in 1...2 {
+            let started = Date()
+            let result = try await DiskUsageModel.scanUsingBaseline(
+                url, full: false, store: store, control: DiskScanControl(), progress: { _ in },
+                status: { print("MEASURE pass \(pass) status: \($0)") })
+            let stalls = result.snapshot.issues.filter { $0.contains("did not respond") }
+            print("MEASURE pass \(pass): patched=\(result.previous != nil) changedFolders=\(result.changedFolders) seconds=\(Int(Date().timeIntervalSince(started))) entries=\(result.snapshot.scannedEntries) nodes=\(result.snapshot.nodes.count) skipped=\(result.snapshot.skippedEntries) stalls=\(stalls.count)")
+            for line in stalls.prefix(10) { print("MEASURE stall: \(line)") }
+            for change in result.changes.prefix(10) {
+                print("MEASURE change: \(result.snapshot.nodes[change.id].path) \(change.delta)")
+            }
+            // The save runs in the background; wait for it before the next open.
+            let file = store.fileURL(forRoot: result.snapshot.rootPath)
+            var saved = false
+            for _ in 0..<600 where !saved {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                if let values = try? file.resourceValues(forKeys: [.contentModificationDateKey]),
+                    let modified = values.contentModificationDate, modified > started
+                {
+                    saved = true
+                }
+            }
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            print("MEASURE pass \(pass) saved=\(saved) bytes=\(size)")
+        }
+    }
+}

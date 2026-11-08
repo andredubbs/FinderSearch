@@ -473,7 +473,11 @@ private final class DiskTreeWalker {
         let parentPath = nodes[item.id].path
         if item.id != 0 { willEnumerate?(parentPath) }
         try checkCancellation()
-        let listing = prefetcher?.take(item) ?? DirectoryLister.list(rootFD: rootFD, item)
+        let control = control
+        let listing =
+            prefetcher?.take(item, cancelled: { control.isCancelled || Task.isCancelled })
+            ?? DirectoryLister.list(rootFD: rootFD, item)
+        try checkCancellation()
         switch listing.outcome {
         case .openFailed(let code):
             if item.id == 0 { throw DiskUsageScanError.unreadableRoot(path: parentPath, code: code) }
@@ -485,6 +489,11 @@ private final class DiskTreeWalker {
             return []
         case .replaced:
             skip("Skipped \(parentPath): replaced during the scan.")
+            return []
+        case .stalled(let seconds):
+            if item.id == 0 { throw DiskUsageScanError.unreadableRoot(path: parentPath, code: ETIMEDOUT) }
+            skip(
+                "Skipped \(parentPath): it did not respond within \(seconds) s (often a stalled cloud, network or virtual folder).")
             return []
         case .listed:
             break
@@ -854,6 +863,8 @@ private struct DirectoryListing: Sendable {
         case openFailed(Int32)
         /// The path now leads to a different folder than the parent listing reported.
         case replaced
+        /// Opening or reading the folder did not return in time; it was skipped.
+        case stalled(seconds: Int)
     }
 
     var outcome: Outcome
@@ -1011,23 +1022,45 @@ private enum DirectoryLister {
 /// Lists folders the walk is about to visit on a few worker threads. Jobs are taken
 /// newest first, which matches the depth-first walk. At most `limit` listings are
 /// held at once, so memory stays bounded however wide the tree is.
+///
+/// The walk never touches the disk itself: it waits for a worker, and a folder whose
+/// listing has not returned after `stallSeconds` is given up on and replaced by a fresh
+/// worker, so one hung folder (a stalled File Provider or network folder) cannot stop
+/// the scan. DaisyDisk's recovered scanner keeps a per-task activity time for the same
+/// reason (REA: FileScanConcurrentTask calls atomicSaveActivityTime after each read).
 private final class ListingPrefetcher: @unchecked Sendable {
     private let condition = NSCondition()
     private var pending: [PendingDirectory] = []
-    private var running = Set<Int>()
+    private var running: [Int: Date] = [:]
     private var done: [Int: DirectoryListing] = [:]
+    private var abandoned = Set<Int>()
     private var stopped = false
+    private var threads = 0
     private let limit = 256
+    private let maxThreads: Int
+    private let stallSeconds: Int
     private let list: @Sendable (PendingDirectory) -> DirectoryListing
 
-    init(workers: Int, list: @escaping @Sendable (PendingDirectory) -> DirectoryListing) {
+    init(
+        workers: Int, stallSeconds: Int = 30,
+        list: @escaping @Sendable (PendingDirectory) -> DirectoryListing
+    ) {
         self.list = list
-        for _ in 0..<max(workers, 0) {
-            let thread = Thread { [weak self] in self?.work() }
-            thread.qualityOfService = .userInitiated
-            thread.stackSize = 1 << 20
-            thread.start()
-        }
+        self.stallSeconds = stallSeconds
+        maxThreads = max(workers, 1) * 4
+        condition.lock()
+        for _ in 0..<max(workers, 1) { startThread() }
+        condition.unlock()
+    }
+
+    /// Call with the lock held.
+    private func startThread() {
+        guard threads < maxThreads else { return }
+        threads += 1
+        let thread = Thread { [weak self] in self?.work() }
+        thread.qualityOfService = .userInitiated
+        thread.stackSize = 1 << 20
+        thread.start()
     }
 
     /// Queues folders in reverse visiting order (the next to visit last).
@@ -1040,22 +1073,30 @@ private final class ListingPrefetcher: @unchecked Sendable {
         condition.unlock()
     }
 
-    func take(_ directory: PendingDirectory) -> DirectoryListing {
+    func take(_ directory: PendingDirectory, cancelled: () -> Bool) -> DirectoryListing {
         condition.lock()
-        while true {
-            if let listing = done.removeValue(forKey: directory.id) {
-                condition.unlock()
-                return listing
-            }
-            if let index = pending.lastIndex(where: { $0.id == directory.id }) {
-                pending.remove(at: index)
-                break
-            }
-            guard running.contains(directory.id) else { break }
-            condition.wait()
+        defer { condition.unlock() }
+        if done[directory.id] == nil && running[directory.id] == nil {
+            // Not started: put it on top so a worker takes it next.
+            pending.removeAll { $0.id == directory.id }
+            pending.append(directory)
+            condition.broadcast()
         }
-        condition.unlock()
-        return list(directory)
+        while true {
+            if let listing = done.removeValue(forKey: directory.id) { return listing }
+            if stopped || cancelled() { return DirectoryListing(outcome: .stalled(seconds: 0)) }
+            if let started = running[directory.id],
+                Date().timeIntervalSince(started) >= Double(stallSeconds)
+            {
+                // Leave the stuck worker behind and keep the scan moving.
+                abandoned.insert(directory.id)
+                running[directory.id] = nil
+                threads -= 1
+                startThread()
+                return DirectoryListing(outcome: .stalled(seconds: stallSeconds))
+            }
+            condition.wait(until: Date().addingTimeInterval(1))
+        }
     }
 
     func stop() {
@@ -1072,16 +1113,27 @@ private final class ListingPrefetcher: @unchecked Sendable {
             condition.lock()
             while pending.isEmpty && !stopped { condition.wait() }
             if stopped {
+                threads -= 1
                 condition.unlock()
                 return
             }
             let directory = pending.removeLast()
-            running.insert(directory.id)
+            running[directory.id] = Date()
             condition.unlock()
             let listing = list(directory)
             condition.lock()
-            running.remove(directory.id)
-            if !stopped { done[directory.id] = listing }
+            if abandoned.remove(directory.id) != nil {
+                // This worker was replaced while it was stuck; it rejoins as a spare.
+                threads += 1
+                if threads > maxThreads {
+                    threads -= 1
+                    condition.unlock()
+                    return
+                }
+            } else {
+                running[directory.id] = nil
+                if !stopped { done[directory.id] = listing }
+            }
             condition.broadcast()
             condition.unlock()
         }
