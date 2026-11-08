@@ -23,6 +23,9 @@ preview files, and manage your files in a familiar macOS interface.
   each file with line numbers and highlighted matches.
 - **Browse your way.** Icon, list, column, and gallery views, Quick Look previews,
   and tabs that restore when you reopen the app.
+- **Analyze disk usage.** Explore folder and volume sizes in an interactive chart
+  and ranked list; choose what to scan and whether to compare allocated space or
+  file size. [How it works →](docs/USAGE.md#analyze-disk-usage)
 - **Get file work done.** Drag selection, copy and move, batch rename, ZIP tools,
   tags, sharing, Trash, and undo.
 - **Stay in control.** Transfer progress, cancellation, and clear choices when

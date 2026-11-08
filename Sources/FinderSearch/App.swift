@@ -5,8 +5,15 @@ import UniformTypeIdentifiers
 
 @main struct FinderSearchApp: App {
     @Environment(\.openWindow) private var openWindow
-    @FocusedObject private var model: SearchModel?
-    @FocusedObject private var workspace: BrowserWorkspace?
+    /// The focused browser. While the disk usage sheet is open both are nil, so
+    /// every command that would act on the browser behind the sheet is disabled.
+    @FocusedObject private var focusedModel: SearchModel?
+    @FocusedObject private var focusedWorkspace: BrowserWorkspace?
+    @FocusedValue(\.diskUsage) private var diskUsage
+    private var model: SearchModel? { diskUsage?.isOpen == true ? nil : focusedModel }
+    private var workspace: BrowserWorkspace? {
+        diskUsage?.isOpen == true ? nil : focusedWorkspace
+    }
     var body: some Scene {
         WindowGroup(id: "browser") {
             BrowserRoot().frame(minWidth: 850, minHeight: 470).onAppear {
@@ -95,7 +102,10 @@ import UniformTypeIdentifiers
                 Button("Refresh") { model?.schedule() }.keyboardShortcut("r")
                 Button("Search") {
                     NotificationCenter.default.post(name: .focusSearch, object: nil)
-                }.keyboardShortcut("f")
+                }.keyboardShortcut("f").disabled(diskUsage?.isOpen == true)
+                Button("Analyze Disk Usage…") { diskUsage?.open() }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
+                    .disabled(diskUsage == nil || diskUsage?.isOpen == true)
             }
         }
     }
@@ -127,6 +137,7 @@ struct BrowserView: View {
     @State private var browserWindow: NSWindow?
     @State private var iconSize: Double = 64
     @State private var gridColumns = 5
+    @State private var diskUsageRequest: DiskUsageRequest?
     private let tags = SidebarTags.values
     var body: some View {
         NavigationSplitView {
@@ -218,6 +229,13 @@ struct BrowserView: View {
                     }.disabled(model.selection.isEmpty).help("Tags")
                 }
                 ToolbarItem {
+                    Button {
+                        openDiskUsage()
+                    } label: {
+                        Image(systemName: "chart.pie")
+                    }.help("Analyze Disk Usage").accessibilityLabel("Analyze Disk Usage")
+                }
+                ToolbarItem {
                     Menu {
                         actions
                     } label: {
@@ -290,6 +308,35 @@ struct BrowserView: View {
         ) {
             QuickLookBrowser(model: model)
         }
+        .sheet(item: $diskUsageRequest) { request in
+            DiskUsageView(rootURL: request.root) { url in
+                if model.busy {
+                    model.error = "Finish the current file operation before browsing to a folder."
+                } else {
+                    model.navigate(url)
+                }
+            }
+        }
+        .focusedSceneValue(
+            \.diskUsage,
+            DiskUsageCommand(isOpen: diskUsageRequest != nil, open: openDiskUsage))
+    }
+    /// The single selected folder, else the folder being browsed. Recents and tag
+    /// views have no folder of their own, so they analyze the home folder.
+    private func openDiskUsage() {
+        guard diskUsageRequest == nil, model.conflict == nil, model.batchRename == nil,
+            model.preview == nil
+        else { return }
+        let items = model.selectedItems
+        let root: URL
+        if items.count == 1, let item = items.first, item.kind == "dir" {
+            root = item.url
+        } else if model.route.hasPrefix("/") {
+            root = model.location
+        } else {
+            root = FileManager.default.homeDirectoryForCurrentUser
+        }
+        diskUsageRequest = DiskUsageRequest(root: root)
     }
     private func installKeyMonitor() {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }

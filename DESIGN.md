@@ -219,3 +219,13 @@ Toolbar controls, menus, lists, tables, sheets, and buttons use the system contr
 - **Don't** remove or prohibit browsing, grids, columns, gallery, tabs, or Finder-style file workflows; they are part of the shipped surface.
 - **Don't** describe this prototype as full advanced Finder parity; keep guidance within the everyday workflow scope.
 - **Don't** hide location, selection, index coverage, errors, or the current file view.
+
+## Disk Usage Analyzer
+
+The analyzer is a read-only native filesystem scan: resource metadata is collected off the main thread, cancellation is supported, and logical/on-disk totals are reported separately. Hard links are counted once; symlinks are not followed. Cloud placeholders and mount boundaries constrain traversal, so results can have partial coverage.
+
+The sunburst is bounded: small entries are grouped, selection can expand a group, and cached geometry follows the selected size metric. It remains an adjunct to the existing four file views and search.
+
+Implementation study: REA 6.5.0 static commands (`inspect-macho`, `inspect-native-dispatch-metadata`, `decode-interface-builder`, `inspect-plist`) examined DaisyDisk 4.34.2. Metadata exposed file-scan size/hard-link/clone/mount fields, normalized tree segments, and separate summary/selection and scope-bar controllers. This is provenance, not a code or asset port; interface decoding was partial, native bodies were not decompiled, and the scan algorithm, complete coverage policy, and proprietary behavior remain unknown.
+
+References: [REA](https://github.com/morluto/rea); Apple [FileManager directory enumerator](https://developer.apple.com/documentation/foundation/filemanager/enumerator%28at%3Aincludingpropertiesforkeys%3Aoptions%3Aerrorhandler%3A%29).

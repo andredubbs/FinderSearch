@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add a read-only Disk Usage analyzer with cancellable scans and bounded sunburst exploration.
+
 ## 0.4.9 — 2026-10-13
 
 - Fix Shift selection in columns and scrolling jumps when clicking files.

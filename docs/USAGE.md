@@ -138,6 +138,36 @@ not intentionally download cloud file contents.
   reopens the last closed tab. Command-N creates a window; Command-Shift-G opens Go to Folder.
   Command-Shift-period toggles hidden files; Command-R refreshes.
 
+### Analyze disk usage
+
+Open the toolbar’s pie-chart button or choose **View → Analyze Disk Usage…**
+(**Shift-Command-U**). It scans the selected folder, or the current
+folder if nothing is selected. The tool is read-only: it does not delete or change
+files. The scanner reads filesystem metadata and directory listings, not file
+contents, and does not intentionally download cloud-file contents.
+
+Choose **On Disk** to compare allocated blocks, or **File Size** for logical file
+length. Double-click a folder in the size-ranked list (or select it and press
+Return), or click its chart segment, to drill in. Use the chart’s **smaller objects**
+group to expand items too small to show individually. Breadcrumbs and
+**Back**/**Forward** return to earlier locations.
+Use **Choose Folder…** to scan a folder, or **Disks** to choose a mounted volume.
+**Stop** cancels a scan; **Rescan** refreshes it. **Browse this folder in
+FinderSearch** opens the selected folder in the browser.
+
+Scans can be partial: permissions, unavailable/dataless cloud items, and mount
+points on another volume can leave entries out. The app reports skipped entries;
+totals cover only scanned items. On modern macOS, startup **Data** and **System**
+volumes are separate scan roots: Data holds your files, apps, and settings;
+System contains macOS and does not include Data. Pick the appropriate root in
+**Disks** rather than treating either as the whole startup disk.
+
+Volume capacity and available-space figures describe the containing volume, not
+the scan total; unscanned areas, other volumes, APFS snapshots, and purgeable space
+make them differ. **On Disk** is a metadata estimate, not reclaimable space:
+APFS clones and other shared blocks may be counted for each file, and snapshot
+accounting limits precision.
+
 Recents uses indexed files modified within 30 days, limited to 1,000 returned
 candidates. Tags use Spotlight metadata and depend on its coverage. Search,
 Recents, and tag results do not accept writes into an ambiguous destination.
