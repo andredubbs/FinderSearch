@@ -1,0 +1,185 @@
+{
+ "round": "r1",
+ "project": "storage-app (working slug; ships inside FinderSearch today as Storage Review)",
+ "date": "2026-11-09",
+ "platform": "macos",
+ "renders": {
+  "tool": "web-foundry bin/swiftui-shot (ImageRenderer, headless, no window)",
+  "sizes": [
+   "1440x900",
+   "1024x700"
+  ],
+  "note": "Mac-only app: desktop 1440 and a small 1024 window replace the 390/1440 phone/desktop pair.",
+  "committed": "shots-web/*.jpg (1600 px JPEG copies); full-size PNGs in shots/ are regenerated with: cd screens && SHOT_W=1440 SHOT_H=900 web-foundry/bin/swiftui-shot . ../shots (SHOT_SET=compact 1024x700, icons, calibration)"
+ },
+ "who_and_feeling": "A developer whose disk keeps filling with build output, models and caches. They should feel the app has measured everything exactly and is careful with their stuff: calm, precise, a little playful.",
+ "calibration": {
+  "reference": "references/c03-daisydisk-appstore-sunburst.png",
+  "rebuild": "shots/calibration-daisydisk-rebuild.png",
+  "side_by_side": "shots/calibration-side-by-side.png",
+  "finding": "Type, colour and layout matched; the gap was data depth. A 3–4 level fixture made every map look like a toy, so fixtures were deepened to 6–9 levels before judging directions."
+ },
+ "directions": [
+  {
+   "slug": "fathom",
+   "name": "Fathom",
+   "thesis": "The disk as a sounding chart: a sunburst of depth rings with sizes printed like soundings, isobaths traced from the chart's outline, drying-green for what can be cleared and chart magenta for cautions. Detail sits in a right-hand column, not a panel.",
+   "layout": "Chart fills the left 55% of the window; right column = reading, folder log, Changed, Cautions, Basket rows.",
+   "navigation": "Breadcrumb depth line in the toolbar; click a ring to drill; basket confirm as a sheet.",
+   "main_interaction": "Select on the chart, decide with K/H/C, Space adds to basket.",
+   "palette": [
+    "#CEE3ED",
+    "#A8CFE0",
+    "#0D2A3D",
+    "#215478",
+    "#D69E33",
+    "#3D8C5E",
+    "#B5176F"
+   ],
+   "type": {
+    "display": "Iowan Old Style (roman, bold, italic soundings)",
+    "ui": "SF Pro"
+   },
+   "texture": "Isobaths: offsets of the chart's smoothed outline, fading with distance (SwiftUI Canvas).",
+   "icon": "shots/icons-contact-sheet.png (contour soundings round one deep hole, clearable ground lit)",
+   "risk": "Pale blue + serif can read as a tasteful default; it needs a dark-mode palette (only light is drawn).",
+   "screens": [
+    "shots/A1-fathom-map.png",
+    "shots/A2-fathom-removable.png",
+    "shots/A3-fathom-basket.png",
+    "shots/A4-fathom-worst-case.png",
+    "shots/A1-fathom-map-1024.png"
+   ],
+   "references": [
+    {
+     "file": "references/s-a04b-coast-survey-boston-1857-detail.jpg",
+     "usedFor": "Small italic soundings printed straight onto the water: sizes printed on the rings."
+    },
+    {
+     "file": "references/s-a04-coast-survey-boston-1857.jpg",
+     "usedFor": "Isobaths following the shoreline: linework that traces the chart outline."
+    },
+    {
+     "file": "references/s-a03-sounding-leads-museo-naval.jpg",
+     "usedFor": "The sounding lead as the mark; deep ink and brass."
+    },
+    {
+     "file": "references/c03-daisydisk-appstore-sunburst.png",
+     "usedFor": "Sunburst craft bar: ring count, thin gaps, size list beside the chart."
+    }
+   ]
+  },
+  {
+   "slug": "strata",
+   "name": "Strata",
+   "thesis": "The disk as a drill core read top to bottom: an icicle chart of stone bands, one band per depth, with geological map hatching for the verdict (diagonal = can go, stipple = hold, plain = keep), so the verdict reads without colour.",
+   "layout": "Core fills the top half full width with a depth scale; below, folder rows on the left and the reading on the right.",
+   "navigation": "Text tabs across the top (Core, Can go, Levo, Changed, Basket) with live counts; no sidebar.",
+   "main_interaction": "Hover a band to read it, click to zoom that band to full width; K/H/G to decide.",
+   "palette": [
+    "#1C1F22",
+    "#26292B",
+    "#ECE8DB",
+    "#FD7845",
+    "#F5C754",
+    "#BD8CFA"
+   ],
+   "type": {
+    "display": "DIN Condensed / DIN Alternate (sizes)",
+    "ui": "Avenir Next"
+   },
+   "texture": "Fine grain plus faint bedding laminations inside each band; hatching only where it carries the verdict.",
+   "icon": "shots/icons-contact-sheet.png (core section with the bright hatched vein)",
+   "risk": "Dark-only; rectangles everywhere can still read as boxy; the theme is the closest of the three to a costume.",
+   "screens": [
+    "shots/B1-strata-core.png",
+    "shots/B2-strata-levo.png",
+    "shots/B3-strata-scanning.png",
+    "shots/B1-strata-core-1024.png"
+   ],
+   "references": [
+    {
+     "file": "references/s-b01-drill-core-boxes-onkalo.jpg",
+     "usedFor": "Cores laid in trays with depth stencilled on the edge: bands with a depth margin."
+    },
+    {
+     "file": "references/s-b04-stratigraphy-eva-mining-cut.png",
+     "usedFor": "Stratigraphy column hatching conventions for rock types: verdict hatching."
+    },
+    {
+     "file": "references/s-b05-varve-lake-suigetsu.jpg",
+     "usedFor": "Fine laminations as texture."
+    },
+    {
+     "file": "references/c10-diskinventoryx-main.jpg",
+     "usedFor": "Proof that a non-radial map reads for disk space."
+    }
+   ]
+  },
+  {
+   "slug": "ballast",
+   "name": "Ballast",
+   "thesis": "Weight you carry and can drop: a treemap where every folder is a block sized by its weight and coloured by what can go, many blocks picked and dropped together, plus a quick Sort pass over the 20 heaviest.",
+   "layout": "Treemap fills the window; right rail holds the reading, Keep/Hold/Drop, what's inside, and the basket.",
+   "navigation": "Text tabs at the top (Map, Sort, Changed, Levo, Basket); number keys switch.",
+   "main_interaction": "Shift-click several blocks, Space to basket; Sort mode walks the heaviest one at a time with K/H/D.",
+   "palette": [
+    "#122B26",
+    "#1A3B33",
+    "#EBC473",
+    "#EEF2E8",
+    "#FF805E",
+    "#618790",
+    "#D19EFF"
+   ],
+   "type": {
+    "display": "Rockwell (headings, weights)",
+    "ui": "SF Pro"
+   },
+   "texture": "Ordered Bayer dither ground, like a manifest halftone (SwiftUI Canvas).",
+   "icon": "shots/icons-contact-sheet.png (one dithered weight)",
+   "risk": "Treemaps are rectangles by nature, so it skirts the no-boxes rule; it's dark-only; the weight icon sits close to stock glyphs.",
+   "screens": [
+    "shots/C1-ballast-map.png",
+    "shots/C2-ballast-sort.png",
+    "shots/C3-ballast-basket.png",
+    "shots/C1-ballast-map-1024.png"
+   ],
+   "references": [
+    {
+     "file": "references/s-c05-left-luggage-ticket-1987.jpg",
+     "usedFor": "Claim-ticket logic for undo: what moved and how to get it back."
+    },
+    {
+     "file": "references/s-c02-crate-board-glass-with-care.jpg",
+     "usedFor": "Stencil voice for Keep/Hold, physical without being cute."
+    },
+    {
+     "file": "references/c05-grandperspective-folders.png",
+     "usedFor": "Treemap craft bar."
+    },
+    {
+     "file": "references/c15-levo-film-main-panel.jpg",
+     "usedFor": "Levo's own presentation of the classification this app cross-checks."
+    }
+   ]
+  }
+ ],
+ "names": {
+  "candidates": [
+   "Fathom",
+   "Strata",
+   "Ballast",
+   "Plumb",
+   "Tidemark"
+  ],
+  "nameLint": "all pass (lint only catches category words)",
+  "note": "Each direction carries its own name; Andrew picks the name with the direction or separately."
+ },
+ "critique": [
+  "CRITIQUE-1.md (pass 1 and pass 2)"
+ ],
+ "selection": null,
+ "status": "awaiting Andrew's keep / cut / mix marks; recommended: fathom",
+ "review_page": "https://app.notion.com/p/413dc1036763818a9573de14af07c05a (private draft)"
+}
