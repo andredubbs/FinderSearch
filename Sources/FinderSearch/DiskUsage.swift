@@ -472,7 +472,7 @@ private final class DiskTreeWalker {
 
         try aggregate()
         if skipped > issues.count {
-            issues.append("\(skipped - issues.count) more issues not listed.")
+            issues.append("\(counted(skipped - issues.count, "more issue")) not listed.")
         }
         if keptSaved > 0 {
             issues.insert(

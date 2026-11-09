@@ -311,7 +311,7 @@ struct StorageFileActions {
                 {
                     update = DiskScanUpdate(baseline: saved.snapshot, changes: changes)
                     previous = saved
-                    status("Re-reading \(changes.changedFolderCount.formatted()) changed folders…")
+                    status("Re-reading \(counted(changes.changedFolderCount, "changed folder"))…")
                 } else {
                     status("The change history can't be trusted for this scan; reading everything…")
                 }
@@ -372,7 +372,7 @@ struct StorageFileActions {
         if let previous = result.previous {
             baselineDate = previous.scannedAt
             scanNote =
-                "Updated the saved scan of \(previous.scannedAt.formatted(date: .abbreviated, time: .shortened)): \(result.changedFolders.formatted()) changed folders re-read in \(elapsed). Full Rescan reads everything again."
+                "Updated the saved scan of \(previous.scannedAt.formatted(date: .abbreviated, time: .shortened)): \(counted(result.changedFolders, "changed folder")) re-read in \(elapsed). Full Rescan reads everything again."
         } else {
             scanNote = "Full scan in \(elapsed). Saved, so opening this folder next time re-reads only what changed."
         }
@@ -643,7 +643,6 @@ struct StorageFileActions {
             return
         }
         trashing = true
-        let bytes = checked.ids.compactMap { node($0)?.allocatedBytes }.reduce(0, +)
         let byPath = Dictionary(uniqueKeysWithValues: zip(checked.urls.map(\.path), checked.ids))
         actions.trash(checked.urls) { [weak self] moved in
             guard let self else { return }
@@ -651,8 +650,9 @@ struct StorageFileActions {
             let movedIDs = moved.compactMap { byPath[$0.path] }
             self.trashed.formUnion(movedIDs)
             self.basket.removeAll { movedIDs.contains($0) }
+            let bytes = movedIDs.compactMap { self.node($0)?.allocatedBytes }.reduce(0, +)
             var lines = [
-                "Moved \(movedIDs.count) of \(checked.urls.count) items to the Trash (\(ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)) on disk). The space comes back when you empty the Trash. Undo puts them back."
+                Self.movedMessage(moved: movedIDs.count, of: checked.urls.count, bytes: bytes)
             ]
             lines.append(contentsOf: checked.problems)
             self.actionMessage = lines.joined(separator: "\n")
@@ -660,10 +660,20 @@ struct StorageFileActions {
         }
     }
 
+    /// What the basket reports after moving: how many moved, what that is on disk,
+    /// when the space returns and how to undo it.
+    nonisolated static func movedMessage(moved: Int, of total: Int, bytes: UInt64) -> String {
+        guard moved > 0 else { return "Nothing was moved to the Trash." }
+        let what = moved == total ? counted(moved, "item") : "\(moved.formatted()) of \(counted(total, "item"))"
+        return
+            "Moved \(what) to the Trash (\(formattedBytes(bytes)) on disk). The space comes back when you empty the Trash. Edit ▸ Undo puts \(moved == 1 ? "it" : "them") back."
+    }
+
     /// After Undo the items are back where they were; the scan still describes them.
     func noteUndo() {
+        let count = trashed.count
         trashed = []
-        actionMessage = "Asked to put the moved items back. Rescan to confirm."
+        actionMessage = "Asked to put \(counted(count, "item")) back. Rescan to confirm \(count == 1 ? "it is where it was" : "they are where they were")."
         refreshRows()
     }
 
@@ -690,6 +700,12 @@ struct StorageFileActions {
 }
 
 // MARK: - Formatting
+
+/// "1 item", "1,204 items": a count with its noun, singular only for exactly one.
+/// Pass the plural when it is not the singular plus "s".
+func counted(_ count: Int, _ singular: String, _ plural: String? = nil) -> String {
+    "\(count.formatted()) \(count == 1 ? singular : plural ?? singular + "s")"
+}
 
 private func formattedBytes(_ bytes: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
@@ -863,11 +879,11 @@ struct DiskUsageView: View {
                 } label: {
                     Label(
                         model.basket.isEmpty
-                            ? "Cleanup" : "Cleanup (\(model.basket.count)) · \(formattedBytes(model.basketBytes))",
+                            ? "Basket" : "Basket · \(model.basket.count.formatted()) · \(formattedBytes(model.basketBytes))",
                         systemImage: "trash")
                 }
                 .fixedSize()
-                .help("Review the items you picked and move them to the Trash")
+                .help("See what is in the basket and move it to the Trash")
             }
             if model.phase == .scanning {
                 Button("Stop") { model.cancel() }
@@ -931,7 +947,7 @@ struct DiskUsageView: View {
             ProgressView().controlSize(.large)
             Text(model.scanStatus ?? "Scanning \(model.root.path)…").font(.headline)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: 520)
-            Text("\((model.progress?.entries ?? 0).formatted()) items")
+            Text(counted(model.progress?.entries ?? 0, "item"))
                 .monospacedDigit().foregroundStyle(.secondary)
             Text(model.progress?.path ?? " ")
                 .font(.caption).foregroundStyle(.tertiary)
@@ -979,7 +995,7 @@ struct DiskUsageView: View {
             }
             .pickerStyle(.segmented).labelsHidden()
             .padding(.horizontal, 14).padding(.top, 10)
-            .help("Contents of this folder, everything the review says can go, or where Levo would remove something the review keeps")
+            .help("This folder's contents, everything that is OK to remove, where Levo would remove something we keep or hold, or folders that changed size since the saved scan")
             if model.listMode == .contents {
                 focusHeader
             } else {
@@ -1015,7 +1031,7 @@ struct DiskUsageView: View {
                 description: Text("There is nothing in this folder."))
         case .removable:
             ContentUnavailableView(
-                model.reviewing ? "Reviewing…" : "Nothing Offered", systemImage: "checkmark.shield",
+                model.reviewing ? "Reviewing…" : "Nothing to Remove", systemImage: "checkmark.shield",
                 description: Text(
                     "Only folders a rule recognises as rebuildable or replaceable, or that you marked OK to remove, are listed."))
         case .changed:
@@ -1031,7 +1047,7 @@ struct DiskUsageView: View {
                 "No Disagreements", systemImage: "checkmark.circle",
                 description: Text(
                     model.levoStatus
-                        ?? "Nothing Levo would remove is kept or held here\(model.levoOutsideScan > 0 ? " (\(model.levoOutsideScan) of Levo's items are outside this scan)" : "")."))
+                        ?? "Nothing Levo would remove is kept or held here\(model.levoOutsideScan > 0 ? " (\(model.levoOutsideScan.formatted()) of Levo's items \(model.levoOutsideScan == 1 ? "is" : "are") outside this scan)" : "")."))
         }
     }
 
@@ -1040,14 +1056,14 @@ struct DiskUsageView: View {
             VStack(alignment: .leading, spacing: 2) {
                 switch model.listMode {
                 case .removable:
-                    Text("Can go").font(.headline)
-                    Text("\(model.candidates.count.formatted()) items · \(formattedBytes(model.candidates.compactMap { model.node($0)?.allocatedBytes }.reduce(0, +))) on disk")
+                    Text("OK to remove").font(.headline)
+                    Text("\(removableCount) · \(formattedBytes(model.candidates.compactMap { model.node($0)?.allocatedBytes }.reduce(0, +))) on disk")
                         .font(.caption).foregroundStyle(.secondary)
                 case .levo:
-                    Text("Levo would remove, review keeps").font(.headline)
+                    Text("Levo would remove \(counted(model.disagreements.count, "thing")) we keep or hold").font(.headline)
                     Text(
                         model.levoStatus
-                            ?? "\(model.levoCount) Levo removals checked · \(model.levoOutsideScan) outside this scan"
+                            ?? "\(counted(model.levoCount, "Levo removal")) checked · \(model.levoOutsideScan.formatted()) \(model.levoOutsideScan == 1 ? "is" : "are") outside this scan"
                     )
                     .font(.caption).foregroundStyle(.secondary)
                 case .changed:
@@ -1065,10 +1081,16 @@ struct DiskUsageView: View {
             if model.listMode == .removable {
                 Button("Add All") { model.addToBasket(model.candidates) }
                     .disabled(model.candidates.isEmpty)
-                    .help("Put every listed item in the cleanup basket")
+                    .help("Put everything listed in the basket")
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    /// "128 folders" when every candidate is a folder, otherwise "128 items".
+    private var removableCount: String {
+        let allFolders = model.candidates.allSatisfy { model.node($0)?.isDirectory == true }
+        return counted(model.candidates.count, allFolders ? "folder" : "item")
     }
 
     private var focusHeader: some View {
@@ -1077,7 +1099,7 @@ struct DiskUsageView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(model.focus.map(nodeLabel) ?? "")
                         .font(.headline).lineLimit(1).truncationMode(.middle)
-                    Text("\(model.rows.count.formatted()) items")
+                    Text(counted(model.rows.count, "item"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
@@ -1115,8 +1137,8 @@ struct DiskUsageView: View {
                     }
                     if row.inBasket {
                         Image(systemName: "trash.circle.fill").font(.caption)
-                            .foregroundStyle(.blue).help("In the cleanup basket")
-                            .accessibilityLabel("In cleanup basket")
+                            .foregroundStyle(.blue).help("In the basket")
+                            .accessibilityLabel("In the basket")
                     }
                 }
                 if let subtitle = row.subtitle {
@@ -1191,7 +1213,7 @@ struct DiskUsageView: View {
             }
             .frame(maxHeight: 280)
         } else {
-            Text("Select an item to see what the review says about it, decide, or add it to the cleanup basket.")
+            Text("Select something to see why it has its label, make your own call, or put it in the basket.")
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
         }
@@ -1200,7 +1222,8 @@ struct DiskUsageView: View {
     private func sizeLine(_ node: DiskUsageNode) -> String {
         var text = "On disk \(formattedBytes(node.allocatedBytes)) · File size \(formattedBytes(node.logicalBytes))"
         if node.descendantCount > 0 {
-            text += " · \(node.descendantCount.formatted()) \(node.kind == .smallFiles ? "files" : "items inside")"
+            text += " · " + (node.kind == .smallFiles
+                ? counted(Int(node.descendantCount), "file") : counted(Int(node.descendantCount), "item") + " inside")
         }
         return text
     }
@@ -1226,7 +1249,7 @@ struct DiskUsageView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
-            Text("Unlabelled: no rule recognises this, so it is never offered for removal.")
+            Text("No label. No rule recognises this, so it is never offered for removal.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -1248,12 +1271,12 @@ struct DiskUsageView: View {
 
     @ViewBuilder private func basketButton(_ node: DiskUsageNode) -> some View {
         if model.basket.contains(node.id) {
-            Button("Remove from Cleanup") { model.removeFromBasket(node.id) }
+            Button("Remove from Basket") { model.removeFromBasket(node.id) }
         } else {
             let blocker = model.removalBlocker(for: node.id)
-            Button("Add to Cleanup") { model.addToBasket([node.id]) }
+            Button("Add to Basket") { model.addToBasket([node.id]) }
                 .disabled(blocker != nil)
-                .help(blocker ?? "Put this in the cleanup basket")
+                .help(blocker ?? "Put this in the basket")
         }
     }
 
@@ -1262,15 +1285,15 @@ struct DiskUsageView: View {
     private var basketSheet: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Cleanup").font(.title2.weight(.semibold))
+                Text("Basket").font(.title2.weight(.semibold))
                 Spacer()
-                Text("\(model.basket.count) items · \(formattedBytes(model.basketBytes)) on disk")
+                Text("\(counted(model.basket.count, "item")) · \(formattedBytes(model.basketBytes)) on disk")
                     .monospacedDigit().foregroundStyle(.secondary)
             }
             if model.basket.isEmpty {
                 ContentUnavailableView(
                     "Nothing Picked", systemImage: "trash",
-                    description: Text("Pick items from the Removable list, or select one and choose Add to Cleanup."))
+                    description: Text("Add things from the Removable list, or select one and choose Add to Basket."))
                 .frame(maxHeight: .infinity)
             } else {
                 List {
@@ -1321,16 +1344,18 @@ struct DiskUsageView: View {
                 }
                 Spacer()
                 Button("Done") { showingBasket = false }.keyboardShortcut(.cancelAction)
-                Button("Move to Trash…") { confirmingTrash = true }
+                Button(model.basket.isEmpty ? "Move to Trash…" : "Move \(counted(model.basket.count, "Item")) to Trash…") {
+                    confirmingTrash = true
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.basket.isEmpty || fileActions == nil || model.trashing)
-                    .help(fileActions == nil ? "Open Storage from a browser window to move files" : "Move these items to the Trash")
+                    .help(fileActions == nil ? "Open Storage Review from a browser window to move files" : "Move everything in the basket to the Trash")
             }
         }
         .padding(16)
         .frame(minWidth: 620, idealWidth: 700, minHeight: 420, idealHeight: 520)
         .confirmationDialog(
-            "Move \(model.basket.count) items (\(formattedBytes(model.basketBytes))) to the Trash?",
+            "Move \(counted(model.basket.count, "item")) (\(formattedBytes(model.basketBytes))) to the Trash?",
             isPresented: $confirmingTrash
         ) {
             Button("Move to Trash", role: .destructive) {
@@ -1338,7 +1363,7 @@ struct DiskUsageView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Each item is checked again first. You can undo this, and nothing is deleted until you empty the Trash.")
+            Text("Each one is checked again first. Edit ▸ Undo puts \(model.basket.count == 1 ? "it" : "them") back, and nothing is deleted until you empty the Trash.")
         }
     }
 
@@ -1384,7 +1409,7 @@ struct DiskUsageView: View {
                 if snapshot.skippedEntries > 0 || !snapshot.issues.isEmpty {
                     HStack(spacing: 6) {
                         Label(
-                            "Partial scan: \(snapshot.skippedEntries.formatted()) items were skipped (unreadable, on another volume or cloud-managed), so totals cover only what was scanned.",
+                            "Partial scan: \(counted(snapshot.skippedEntries, "item")) \(snapshot.skippedEntries == 1 ? "was" : "were") skipped (unreadable, on another volume or cloud-managed), so totals cover only what was scanned.",
                             systemImage: "exclamationmark.triangle"
                         )
                         .foregroundStyle(.orange)
@@ -1415,7 +1440,7 @@ struct DiskUsageView: View {
     private func scanSummary(_ snapshot: DiskUsageSnapshot) -> String {
         guard let root = model.node(snapshot.rootID) else { return "" }
         return
-            "Scanned \(snapshot.scannedEntries.formatted()) items under \(snapshot.rootPath): \(formattedBytes(model.metric.bytes(in: root))) \(model.metric.surfaceTitle.lowercased())."
+            "Scanned \(counted(snapshot.scannedEntries, "item")) under \(snapshot.rootPath): \(formattedBytes(model.metric.bytes(in: root))) \(model.metric.surfaceTitle.lowercased())."
     }
 
     private func volumeSummary(capacity: UInt64, available: UInt64?) -> String {

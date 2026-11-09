@@ -605,7 +605,7 @@ struct DiskUsageChart: View {
             if let id = segment.nodeID, let node = layout.node(id) {
                 title = node.name
             } else {
-                title = "\(segment.groupedCount) smaller objects"
+                title = counted(segment.groupedCount, "smaller object")
             }
             detail = SunburstStyle.size(segment.bytes)
         } else if case .center? = hit, canGoBack(layout) {
@@ -653,7 +653,7 @@ struct DiskUsageChart: View {
         if let id = segment.nodeID, let node = layout.node(id) {
             return "\(node.name) — \(size) (\(share))"
         }
-        return "\(segment.groupedCount) smaller objects — \(size) (\(share)). Click to expand."
+        return "\(counted(segment.groupedCount, "smaller object")) — \(size) (\(share)). Click to expand."
     }
 
     /// Hovering selects the real node under the pointer so the list follows;
