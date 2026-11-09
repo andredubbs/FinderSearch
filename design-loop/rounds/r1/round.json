@@ -179,7 +179,11 @@
  "critique": [
   "CRITIQUE-1.md (pass 1 and pass 2)"
  ],
- "selection": null,
- "status": "awaiting Andrew's keep / cut / mix marks; recommended: fathom",
+ "selection": {
+  "result": "all rejected",
+  "quote": "these are terrible. theres no way it used all our tools. i need an audit",
+  "date": "2026-11-09"
+ },
+ "status": "rejected; see docs/design/AUDIT-r1.md",
  "review_page": "https://app.notion.com/p/413dc1036763818a9573de14af07c05a (private draft)"
 }
