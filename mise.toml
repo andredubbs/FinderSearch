@@ -1,0 +1,11 @@
+[tasks.lint]
+description = "Check source and configuration"
+run = "swift package dump-package >/dev/null"
+
+[tasks.check]
+description = "Run the synchronous landing gate"
+run = "mise run lint"
+
+[tasks.smoke]
+description = "Exercise the real entry point or project configuration"
+run = "swift package describe --type json | python3 -B -c 'import json, sys; spec = json.load(sys.stdin); assert any(\"executable\" in t.get(\"type\", \"\") for t in spec[\"targets\"]); print(\"FinderSearch executable target resolved\")'"

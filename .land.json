@@ -1,0 +1,24 @@
+{
+  "main": "main",
+  "mode": "sync",
+  "verifier": {
+    "host": "air"
+  },
+  "anti_theater": {
+    "enabled": true,
+    "landmines": false,
+    "revert_probe": true
+  },
+  "checks": [
+    {
+      "name": "check",
+      "run": "mise run check",
+      "timeout": 20
+    },
+    {
+      "name": "smoke",
+      "run": "mise run smoke",
+      "timeout": 10
+    }
+  ]
+}
