@@ -191,7 +191,7 @@ struct BatchRenameSheet: View {
                 }.keyboardShortcut(.defaultAction).disabled(
                     checking || message != nil || moves.isEmpty || model.busy)
             }
-        }.padding(24).frame(width: 560)
+        }.padding(24).frame(minWidth: 460, idealWidth: 560, maxWidth: 680)
             .task(id: spec) {
                 checking = true; message = nil
                 do {

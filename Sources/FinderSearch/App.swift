@@ -409,10 +409,7 @@ struct BrowserView: View {
         }
         .modifier(CutAppearance(path: hit.path))
         .padding(6).frame(maxWidth: .infinity)
-        .background(
-            model.selection.contains(hit.path) ? Color.accentColor.opacity(0.22) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 5)
-        )
+        .modifier(SelectionHighlight(selected: model.selection.contains(hit.path)))
         .contentShape(Rectangle())
         .modifier(FileClickActions(select: { select(hit) }, open: { model.open(hit) }))
         .contextMenu { rowActions(hit) }.draggable(hit.url)

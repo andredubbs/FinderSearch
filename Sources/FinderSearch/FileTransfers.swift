@@ -65,7 +65,7 @@ struct ConflictSheet: View {
                     .defaultAction)
                 Button("Replace") { choose(.replace, applyToAll) }
             }
-        }.padding(24).frame(width: 510)
+        }.padding(24).frame(minWidth: 420, idealWidth: 510, maxWidth: 640)
     }
 }
 

@@ -19,11 +19,7 @@ import AppKit
         table.intercellSpacing = NSSize(width: 0, height: 0)
         table.allowsMultipleSelection = true; table.usesAlternatingRowBackgroundColors = true
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        for (key, title, width, minimum) in [
-            ("name", "Name", 300.0, 180.0), ("modified", "Date Modified", 180.0, 145.0),
-            ("size", "Size", 85.0, 70.0), ("kind", "Kind", 130.0, 90.0),
-            ("where", "Where", 200.0, 130.0),
-        ] {
+        for (key, title, width, minimum) in FileListColumns.all {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key))
             column.title = title; column.width = width; column.minWidth = minimum
             if key != "where" {
@@ -444,4 +440,15 @@ import AppKit
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     deinit { iconTask?.cancel() }
+}
+
+/// Column titles and starting widths for the list view. The loading skeleton
+/// reads the same values so its header lines up with the table that replaces it.
+enum FileListColumns {
+    static let all: [(key: String, title: String, width: Double, minimum: Double)] = [
+        ("name", "Name", 300.0, 180.0), ("modified", "Date Modified", 180.0, 145.0),
+        ("size", "Size", 85.0, 70.0), ("kind", "Kind", 130.0, 90.0),
+        ("where", "Where", 200.0, 130.0),
+    ]
+    static func width(_ key: String) -> Double { all.first { $0.key == key }?.width ?? 0 }
 }

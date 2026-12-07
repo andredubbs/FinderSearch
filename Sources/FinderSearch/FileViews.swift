@@ -165,6 +165,19 @@ private final class ThumbnailCompletion: @unchecked Sendable {
     }
 }
 
+/// Selection wash shared by the icon grid and the gallery strip. Only selected
+/// items get a surface; unselected items stay open on the window background.
+struct SelectionHighlight: ViewModifier {
+    let selected: Bool
+    func body(content: Content) -> some View {
+        content.background {
+            if selected {
+                RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.22))
+            }
+        }
+    }
+}
+
 struct GalleryBrowser<RowMenu: View>: View {
     @ObservedObject var model: SearchModel
     let select: (Hit) -> Void
@@ -191,10 +204,9 @@ struct GalleryBrowser<RowMenu: View>: View {
                                 FileNameLabel(model: model, hit: hit, centered: true).frame(
                                     width: 100)
                             }.modifier(CutAppearance(path: hit.path)).padding(7)
-                                .background(
-                                    model.selection.contains(hit.path)
-                                        ? Color.accentColor.opacity(0.22) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 5)
+                                .modifier(
+                                    SelectionHighlight(
+                                        selected: model.selection.contains(hit.path))
                                 ).contentShape(Rectangle())
                                 .contextMenu { rowMenu(hit) }
                                 .modifier(

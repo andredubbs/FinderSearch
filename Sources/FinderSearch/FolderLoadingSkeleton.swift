@@ -5,18 +5,21 @@ import SwiftUI
 struct FolderLoadingSkeleton: View {
     let mode: FileViewMode
     var iconSize: Double = 64
+    private let nameWidth = FileListColumns.width("name")
+    private let modifiedWidth = FileListColumns.width("modified")
+    private let sizeWidth = FileListColumns.width("size")
 
     var body: some View {
         VStack(spacing: 0) {
             if mode == .list {
                 HStack(spacing: 0) {
-                    Text("Name").frame(width: 300, alignment: .leading)
-                    Text("Date Modified").frame(width: 180, alignment: .leading)
-                    Text("Size").frame(width: 85, alignment: .leading)
+                    Text("Name").frame(width: nameWidth, alignment: .leading)
+                    Text("Date Modified").frame(width: modifiedWidth, alignment: .leading)
+                    Text("Size").frame(width: sizeWidth, alignment: .leading)
                     Text("Kind").frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 11)).padding(.leading, 18).frame(height: 27)
-                .clipped()
+                .lineLimit(1).font(.system(size: 11)).padding(.leading, 18)
+                .frame(minHeight: 27)
                 Divider()
             }
             Canvas { context, size in draw(context: context, size: size) }
@@ -45,9 +48,11 @@ struct FolderLoadingSkeleton: View {
                 let width = mode == .list ? 210.0 : max(40, size.width - 62)
                 block(inset + 24, y + 8, width * [0.8, 0.6, 0.95, 0.7][row % 4], 8)
                 if mode == .list {
-                    block(318, y + 8, 112, 8)
-                    block(526, y + 8, 48, 8)
-                    block(588, y + 8, min(94, size.width - 600), 8)
+                    let modifiedX = inset + nameWidth, sizeX = modifiedX + modifiedWidth
+                    let kindX = sizeX + sizeWidth
+                    block(modifiedX, y + 8, 112, 8)
+                    block(sizeX + 28, y + 8, 48, 8)
+                    block(kindX + 5, y + 8, min(94, size.width - kindX - 17), 8)
                 }
             }
         case .icons:
