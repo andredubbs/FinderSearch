@@ -466,7 +466,7 @@ struct BrowserView: View {
                 if let fraction = progress.fraction {
                     ProgressView(value: fraction).frame(width: 100)
                 }
-                Text("\(model.operationName) · \(progress.item)").lineLimit(1)
+                Text("\(model.operationName) — \(progress.item)").lineLimit(1)
                 if progress.bytes > 0 {
                     Text(
                         ByteCountFormatter.string(fromByteCount: progress.bytes, countStyle: .file)

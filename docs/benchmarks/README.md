@@ -45,7 +45,7 @@ home folder. An unavailable index or unequal results aborts the comparison rathe
 than recording a misleading speed result. Numbers will vary with hardware, OS,
 index state, filesystem, and other running work.
 
-[Raw samples and environment](search.json) · [Python harness](../../scripts/benchmark_search.py)
+[Raw samples and environment](search.json) — [Python harness](../../scripts/benchmark_search.py)
 · [Native Spotlight helper](../../scripts/benchmark_spotlight.swift)
 
 [Apple's metadata query API](https://developer.apple.com/documentation/foundation/nsmetadataquery)
